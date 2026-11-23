@@ -1,9 +1,10 @@
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 
 from rail_signal_studio.landxml import read_landxml
-from rail_signal_studio.project import Project
+from rail_signal_studio.project import APP_ID, DATABASE, SCHEMA_V1, Project
 
 
 SAMPLE = Path(__file__).resolve().parents[1] / "examples" / "sample-line.xml"
@@ -34,6 +35,57 @@ class LandXmlTests(unittest.TestCase):
 
 
 class ProjectTests(unittest.TestCase):
+    def test_migrates_a_populated_v1_project(self):
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            with sqlite3.connect(directory / DATABASE) as db:
+                db.executescript(SCHEMA_V1)
+                db.execute(f"PRAGMA application_id = {APP_ID}")
+                db.execute("PRAGMA user_version = 1")
+                db.execute("INSERT INTO track_revision VALUES (1, 'a.xml', 'sources/a.xml', 'hash', '{}')")
+                db.execute("INSERT INTO alignment VALUES (1, 1, '본선', 0, 10, '[[0,0,0],[10,10,0]]')")
+                db.execute("INSERT INTO alternative VALUES (1, 1, '폐색안 A')")
+                db.execute("INSERT INTO detection_boundary VALUES (1, 1, 1, 1, 3)")
+            db.close()
+            project = Project(directory)
+            try:
+                self.assertIsNone(project.revisions()[0]["parent_id"])
+                self.assertEqual(project.boundaries(1)[0]["offset_m"], 3)
+                self.assertEqual(project.connections(1), [])
+                self.assertIsNone(project.db.execute("PRAGMA foreign_key_check").fetchone())
+            finally:
+                project.close()
+
+    def test_connection_forks_track_revision_and_copies_both_alternatives(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = Project(Path(folder), create=True)
+            try:
+                parent = project.import_landxml(SAMPLE)
+                main, siding = [row["id"] for row in project.alignments(parent)]
+                first = project.alternatives(parent)[0]["id"]
+                second = project.add_alternative(parent, "폐색안 B")
+                project.add_boundary(first, main, 1200)
+                project.add_boundary(second, siding, 1150)
+                with self.assertRaisesRegex(ValueError, "평면 이격"):
+                    project.add_connection(parent, main, 1300, siding, "start", -1)
+                child = project.add_connection(parent, main, 1100, siding, "start", -1)
+                self.assertEqual(project.revisions()[-1]["parent_id"], parent)
+                self.assertEqual(project.import_landxml(SAMPLE), parent)
+                self.assertEqual(project.connections(parent), [])
+                new_main, _ = [row["id"] for row in project.alignments(child)]
+                new_first, new_second = project.alternatives(child)
+                self.assertEqual(project.boundaries(new_first["id"])[0]["offset_m"], 200)
+                self.assertEqual(project.boundaries(new_second["id"])[0]["offset_m"], 150)
+                with self.assertRaisesRegex(ValueError, "접속점"):
+                    project.add_boundary(new_first["id"], new_main, 1100)
+                switch = project.connections(child)[0]
+                removed = project.remove_connection(child, switch["id"])
+                self.assertEqual(project.connections(removed), [])
+                self.assertEqual(len(project.connections(child)), 1)
+                self.assertEqual(project.boundaries(first)[0]["alignment_id"], main)
+            finally:
+                project.close()
+
     def test_persists_independent_alternatives_and_preserves_revisions(self):
         with tempfile.TemporaryDirectory() as folder:
             directory = Path(folder)

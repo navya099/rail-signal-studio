@@ -7,18 +7,45 @@ import sqlite3
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
+from .landxml import point_at
 from .project import DATABASE, Project
+from .topology import build_layout
 
 
-def point_at(points, offset):
-    right = bisect_left(points, offset, key=lambda point: point[0])
-    if right == 0:
-        return points[0][1:]
-    if right == len(points):
-        return points[-1][1:]
-    start, end = points[right - 1], points[right]
-    fraction = (offset - start[0]) / (end[0] - start[0])
-    return tuple(a + (b - a) * fraction for a, b in zip(start[1:], end[1:]))
+class ConnectionDialog(simpledialog.Dialog):
+    def __init__(self, root, alignments, active):
+        self.alignments = alignments
+        self.active = active
+        super().__init__(root, title="분기기 추가")
+
+    def body(self, frame):
+        labels = [f"{row['name']} · {row['id']}" for row in self.alignments]
+        fields = [
+            ("본선", ttk.Combobox(frame, state="readonly", values=labels)),
+            ("본선 분기 측점 (m)", ttk.Entry(frame)),
+            ("분기선", ttk.Combobox(frame, state="readonly", values=labels)),
+            ("분기선 접속단", ttk.Combobox(frame, state="readonly", values=("시작", "끝"))),
+            ("본선 공통측", ttk.Combobox(frame, state="readonly", values=("측점 감소측", "측점 증가측"))),
+        ]
+        self.host, self.station, self.branch, self.end, self.common = [widget for _, widget in fields]
+        host_index = next(i for i, row in enumerate(self.alignments) if row["id"] == self.active["id"])
+        self.host.current(host_index)
+        self.branch.current(1 if host_index == 0 else 0)
+        self.end.current(0)
+        self.common.current(0)
+        for index, (label, widget) in enumerate(fields):
+            ttk.Label(frame, text=label).grid(row=index, column=0, sticky="w", padx=(0, 8), pady=4)
+            widget.grid(row=index, column=1, sticky="ew", pady=4)
+        return self.station
+
+    def apply(self):
+        self.result = (
+            self.alignments[self.host.current()]["id"],
+            self.station.get(),
+            self.alignments[self.branch.current()]["id"],
+            ("start", "end")[self.end.current()],
+            (-1, 1)[self.common.current()],
+        )
 
 
 class Studio:
@@ -30,9 +57,12 @@ class Studio:
         self.alignments = []
         self.geometry = {}
         self.boundaries = []
+        self.connections = []
+        self.layout = build_layout([], [], [])
         self.status = tk.StringVar(value="프로젝트를 만들거나 열어서 시작하세요.")
         self.inspection = tk.StringVar(value="검지 경계를 선택하세요.")
         self.coordinate_note = tk.StringVar()
+        self.layout_note = tk.StringVar()
         root.title("철도신호 설계실 · Rail Signal Studio")
         root.geometry("1080x660")
         root.minsize(800, 480)
@@ -75,7 +105,7 @@ class Studio:
         self.canvas.bind("<Button-1>", self.select_marker)
         ttk.Label(center, textvariable=self.coordinate_note).pack(anchor="w", padx=5)
 
-        right = ttk.LabelFrame(body, text="검지 경계 속성", padding=10)
+        right = ttk.LabelFrame(body, text="선택 객체 속성", padding=10)
         right.grid(row=0, column=2, sticky="nsew", padx=(8, 0))
         ttk.Label(right, textvariable=self.inspection, wraplength=155, width=20, justify="left").pack(anchor="w")
         ttk.Separator(right).pack(fill="x", pady=10)
@@ -88,8 +118,10 @@ class Studio:
         self.remove_button = ttk.Button(right, text="선택 경계 삭제", command=self.remove_boundary)
         self.remove_button.pack(fill="x", pady=6)
 
-        tray = ttk.LabelFrame(root, text="현재 신호 대안의 검지 경계", padding=6)
-        tray.pack(fill="x", padx=12, pady=(8, 0))
+        self.tray = ttk.Notebook(root)
+        self.tray.pack(fill="x", padx=12, pady=(8, 0))
+        tray = ttk.Frame(self.tray, padding=6)
+        self.tray.add(tray, text="검지 경계")
         self.table = ttk.Treeview(tray, columns=("alignment", "station"), show="headings", height=5, selectmode="browse")
         self.table.heading("alignment", text="선형")
         self.table.heading("station", text="측점 (m)")
@@ -99,8 +131,44 @@ class Studio:
         scrollbar = ttk.Scrollbar(tray, orient="vertical", command=self.table.yview)
         scrollbar.pack(side="right", fill="y")
         self.table.configure(yscrollcommand=scrollbar.set)
+        self.connection_tab = ttk.Frame(self.tray, padding=6)
+        self.tray.add(self.connection_tab, text="분기기")
+        actions = ttk.Frame(self.connection_tab)
+        actions.pack(side="right", padx=(8, 0), fill="y")
+        self.add_connection_button = ttk.Button(actions, text="분기기 추가", command=self.add_connection)
+        self.add_connection_button.pack(fill="x")
+        self.remove_connection_button = ttk.Button(actions, text="분기기 제거", command=self.remove_connection)
+        self.remove_connection_button.pack(fill="x", pady=5)
+        self.connection_table = self.result_table(
+            self.connection_tab, (("본선", 140), ("측점 (m)", 82), ("분기선 접속단", 160), ("공통측", 95))
+        )
+        self.section_tab = ttk.Frame(self.tray, padding=6)
+        self.tray.add(self.section_tab, text="검지구간")
+        self.section_table = self.result_table(
+            self.section_tab, (("구간", 70), ("선로 범위", 190), ("길이 (m)", 85), ("경계·개방단", 270))
+        )
+        self.block_tab = ttk.Frame(self.tray, padding=6)
+        self.tray.add(self.block_tab, text="폐색 후보")
+        ttk.Label(self.block_tab, textvariable=self.layout_note, wraplength=720).pack(side="bottom", anchor="w")
+        self.block_table = self.result_table(
+            self.block_tab, (("구간", 70), ("시작", 180), ("종료", 180), ("길이 (m)", 85))
+        )
+        self.tray.bind("<<NotebookTabChanged>>", lambda _: self.refresh_selection())
         ttk.Label(root, textvariable=self.status, padding=(12, 7)).pack(fill="x")
         self.refresh_selection()
+
+    def result_table(self, frame, columns):
+        keys = tuple(f"c{i}" for i in range(len(columns)))
+        table = ttk.Treeview(frame, columns=keys, show="headings", height=5, selectmode="browse")
+        for key, (label, width) in zip(keys, columns):
+            table.heading(key, text=label)
+            table.column(key, width=width, minwidth=55)
+        table.pack(side="left", fill="both", expand=True)
+        scrollbar = ttk.Scrollbar(frame, orient="vertical", command=table.yview)
+        scrollbar.pack(side="right", fill="y")
+        table.configure(yscrollcommand=scrollbar.set)
+        table.bind("<<TreeviewSelect>>", lambda _: self.refresh_selection())
+        return table
 
     def close(self):
         if self.project:
@@ -164,22 +232,31 @@ class Studio:
         index = combo.current()
         return rows[index] if 0 <= index < len(rows) else None
 
-    def refresh_revisions(self, revision_id=None):
+    def refresh_revisions(self, revision_id=None, alternative_name=None):
         self.revisions = self.project.revisions()
-        self.choose(self.revision, self.revisions, [f"r{row['id']} · {row['source_name']}" for row in self.revisions], revision_id)
-        self.load_revision()
+        labels = []
+        for row in self.revisions:
+            source = row["source_name"] if row["parent_id"] is None else f"r{row['parent_id']} 배선 수정"
+            labels.append(f"r{row['id']} · {source}")
+        self.choose(self.revision, self.revisions, labels, revision_id)
+        self.load_revision(alternative_name)
 
-    def load_revision(self):
+    def load_revision(self, alternative_name=None):
         revision = self.selected(self.revision, self.revisions)
         self.alignments = self.project.alignments(revision["id"]) if revision else []
+        self.connections = self.project.connections(revision["id"]) if revision else []
+        self.lines = {row["id"]: row for row in self.alignments}
         self.geometry = {row["id"]: json.loads(row["plan_points"]) for row in self.alignments}
         self.choose(self.alignment, self.alignments, [f"{row['name']} · {row['id']}" for row in self.alignments],
                     self.alignments[0]["id"] if self.alignments else None)
-        self.refresh_alternatives()
+        self.refresh_connections()
+        self.refresh_alternatives(alternative_name=alternative_name)
 
-    def refresh_alternatives(self, alternative_id=None):
+    def refresh_alternatives(self, alternative_id=None, alternative_name=None):
         revision = self.selected(self.revision, self.revisions)
         self.alternatives = self.project.alternatives(revision["id"]) if revision else []
+        if alternative_name is not None:
+            alternative_id = next((row["id"] for row in self.alternatives if row["name"] == alternative_name), None)
         self.choose(self.alternative, self.alternatives, [row["name"] for row in self.alternatives], alternative_id)
         self.refresh_boundaries()
 
@@ -197,6 +274,48 @@ class Studio:
             return
         self.refresh_alternatives(alternative_id)
 
+    def add_connection(self):
+        revision = self.selected(self.revision, self.revisions)
+        active = self.selected(self.alignment, self.alignments)
+        if revision is None or active is None or len(self.alignments) < 2:
+            return
+        dialog = ConnectionDialog(self.root, self.alignments, active)
+        if dialog.result is None:
+            return
+        try:
+            new_revision = self.project.add_connection(revision["id"], *dialog.result)
+        except (ValueError, sqlite3.Error) as error:
+            self.error(error)
+            return
+        self.select_new_revision(new_revision)
+
+    def remove_connection(self):
+        selection = self.connection_table.selection()
+        revision = self.selected(self.revision, self.revisions)
+        if revision is None or not selection:
+            return
+        try:
+            new_revision = self.project.remove_connection(revision["id"], int(selection[0]))
+        except (ValueError, sqlite3.Error) as error:
+            self.error(error)
+            return
+        self.select_new_revision(new_revision)
+
+    def select_new_revision(self, revision_id):
+        alternative_name = self.alternative.get()
+        self.refresh_revisions(revision_id, alternative_name)
+        self.status.set(f"배선 변경을 리비전 r{revision_id}에 저장했습니다.")
+
+    def refresh_connections(self):
+        self.connection_table.delete(*self.connection_table.get_children())
+        for row in self.connections:
+            host, branch = self.lines[row["host_id"]], self.lines[row["branch_id"]]
+            station = host["start_station_m"] + row["host_offset_m"]
+            branch_end = "시작" if row["branch_end"] == "start" else "끝"
+            common = "감소측" if row["common_side"] == -1 else "증가측"
+            self.connection_table.insert("", "end", iid=str(row["id"]),
+                                         values=(host["name"], f"{station:.3f}", f"{branch['name']} {branch_end}", common))
+
     def refresh_boundaries(self, selected_id=None):
         alternative = self.selected(self.alternative, self.alternatives)
         self.boundaries = self.project.boundaries(alternative["id"]) if alternative else []
@@ -207,7 +326,39 @@ class Studio:
         if selected_id is not None:
             self.table.selection_set(str(selected_id))
             self.table.see(str(selected_id))
+        self.refresh_layout()
         self.refresh_selection()
+
+    def limit_label(self, limit):
+        line_id, offset = limit.point
+        line = self.lines[line_id]
+        kind = "경계" if limit.boundary_id is not None else "개방단"
+        return f"{line['name']} {line['start_station_m'] + offset:.3f} ({kind})"
+
+    def refresh_layout(self):
+        self.layout = build_layout(self.alignments, self.connections, self.boundaries)
+        self.section_table.delete(*self.section_table.get_children())
+        self.block_table.delete(*self.block_table.get_children())
+        for section in self.layout.sections:
+            names = ", ".join(dict.fromkeys(self.lines[span.alignment_id]["name"] for span in section.spans))
+            length = sum(span.length_m for span in section.spans)
+            limits = ", ".join(dict.fromkeys(self.limit_label(limit) for limit in section.limits))
+            self.section_table.insert("", "end", iid=str(section.number), values=(section.number, names, f"{length:.1f}", limits))
+        for index, block in enumerate(self.layout.blocks):
+            length = sum(span.length_m for span, _ in block.path)
+            self.block_table.insert("", "end", iid=str(index), values=(
+                block.section_number, self.limit_label(block.start), self.limit_label(block.end), f"{length:.1f}"
+            ))
+        note = "개방단은 모형의 끝을 뜻합니다. · " if any(
+            limit.boundary_id is None for section in self.layout.sections for limit in section.limits
+        ) else ""
+        if self.layout.issues:
+            note += self.layout.issues[0]
+            if len(self.layout.issues) > 1:
+                note += f" 외 {len(self.layout.issues) - 1}건"
+        elif self.layout.blocks:
+            note += f"검지구간 {len(self.layout.sections)}개 · 방향별 폐색 후보 {len(self.layout.blocks)}개"
+        self.layout_note.set(note)
 
     def add_boundary(self):
         alternative = self.selected(self.alternative, self.alternatives)
@@ -238,16 +389,32 @@ class Studio:
         selection = self.table.selection()
         row = next((row for row in self.boundaries if str(row["id"]) in selection), None)
         alignment = self.selected(self.alignment, self.alignments)
-        if row is not None:
+        tab = self.tray.select()
+        if tab == str(self.section_tab) and self.section_table.selection():
+            section = self.layout.sections[int(self.section_table.selection()[0]) - 1]
+            ranges = []
+            for span in section.spans[:5]:
+                line = self.lines[span.alignment_id]
+                station = line["start_station_m"]
+                ranges.append(f"{line['name']}\n{station + span.start_m:.3f}–{station + span.end_m:.3f} m")
+            if len(section.spans) > 5:
+                ranges.append(f"외 {len(section.spans) - 5}개 선로 범위")
+            self.inspection.set("\n".join(ranges))
+        elif tab == str(self.block_tab) and self.block_table.selection():
+            block = self.layout.blocks[int(self.block_table.selection()[0])]
+            self.inspection.set(f"{self.limit_label(block.start)}\n→ {self.limit_label(block.end)}")
+        elif row is not None and tab == self.tray.tabs()[0]:
             self.inspection.set(
                 f"{row['name']}\n측점 {row['start_station_m'] + row['offset_m']:.3f} m\n수동 배치"
             )
         else:
-            self.inspection.set("검지 경계를 선택하세요.")
+            self.inspection.set("도면이나 표에서 객체를 선택하세요.")
         self.import_button.configure(state="normal" if self.project else "disabled")
         self.new_alternative.configure(state="normal" if self.revisions else "disabled")
         self.add_button.configure(state="normal" if alignment else "disabled")
         self.remove_button.configure(state="normal" if row is not None else "disabled")
+        self.add_connection_button.configure(state="normal" if len(self.alignments) >= 2 else "disabled")
+        self.remove_connection_button.configure(state="normal" if self.connection_table.selection() else "disabled")
         if alignment:
             start = alignment["start_station_m"]
             self.coordinate_note.set(f"{alignment['name']}  ·  측점 {start:.3f}–{start + alignment['length_m']:.3f} m")
@@ -276,6 +443,14 @@ class Studio:
             selected = active and active["id"] == alignment_id
             coords = [screen(e, n) for _, e, n in points]
             self.canvas.create_line(*coords, width=3 if selected else 2, fill="#205582" if selected else "#7b8c9e")
+        self.draw_layout_selection(screen)
+        switch_selection = self.connection_table.selection() if self.tray.select() == str(self.connection_tab) else ()
+        for connection in self.connections:
+            e, n = point_at(self.geometry[connection["host_id"]], connection["host_offset_m"])
+            x, y = screen(e, n)
+            fill = "#035f67" if str(connection["id"]) in switch_selection else "#88c6ca"
+            self.canvas.create_polygon(x - 6, y, x, y - 6, x + 6, y, x, y + 6,
+                                       fill=fill, outline="#035f67")
         selection = self.table.selection()
         for boundary in self.boundaries:
             e, n = point_at(self.geometry[boundary["alignment_id"]], boundary["offset_m"])
@@ -285,11 +460,36 @@ class Studio:
                                     fill="#b7451c" if selected else "#fff6ed", outline="#a53c16",
                                     tags=(f"boundary-{boundary['id']}",))
 
+    def draw_layout_selection(self, screen):
+        tab = self.tray.select()
+        if tab == str(self.section_tab) and self.section_table.selection():
+            index = int(self.section_table.selection()[0]) - 1
+            for span in self.layout.sections[index].spans:
+                self.draw_span(span, screen, "#087c82")
+        if tab == str(self.block_tab) and self.block_table.selection():
+            index = int(self.block_table.selection()[0])
+            for span, forward in self.layout.blocks[index].path:
+                self.draw_span(span, screen, "#087c82", forward)
+
+    def draw_span(self, span, screen, color, forward=None):
+        points = self.geometry[span.alignment_id]
+        start = bisect_left(points, span.start_m, key=lambda point: point[0])
+        end = bisect_left(points, span.end_m, key=lambda point: point[0])
+        coords = [
+            screen(*point_at(points, span.start_m)),
+            *(screen(e, n) for _, e, n in points[start:end]),
+            screen(*point_at(points, span.end_m)),
+        ]
+        if forward is False:
+            coords.reverse()
+        self.canvas.create_line(*coords, width=5, fill=color, arrow="last" if forward is not None else "none")
+
     def select_marker(self, _event):
         tags = self.canvas.gettags("current")
         for tag in tags:
             if tag.startswith("boundary-"):
                 row_id = tag.removeprefix("boundary-")
+                self.tray.select(0)
                 self.table.selection_set(row_id)
                 self.table.see(row_id)
                 break

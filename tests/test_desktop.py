@@ -4,7 +4,7 @@ import tkinter as tk
 import unittest
 from unittest.mock import patch
 
-from rail_signal_studio.app import Studio
+from rail_signal_studio.app import ConnectionDialog, Studio
 
 
 SAMPLE = Path(__file__).resolve().parents[1] / "examples" / "sample-line.xml"
@@ -64,3 +64,24 @@ class DesktopTests(unittest.TestCase):
             self.assertEqual(studio.alternative.get(), "폐색안 B")
             row = studio.table.get_children()[0]
             self.assertEqual(studio.table.set(row, "station"), "1350.000")
+
+            def submit_connection():
+                for widget in studio.root.winfo_children():
+                    if isinstance(widget, ConnectionDialog):
+                        widget.station.insert(0, "1100")
+                        widget.ok()
+                        return
+
+            studio.tray.select(studio.connection_tab)
+            studio.root.after(30, submit_connection)
+            studio.add_connection_button.invoke()
+            self.assertEqual(studio.alternative.get(), "폐색안 B")
+            self.assertEqual(len(studio.connection_table.get_children()), 1)
+            self.assertEqual(len(studio.section_table.get_children()), 2)
+            self.assertEqual(len(studio.block_table.get_children()), 6)
+            studio.tray.select(studio.block_tab)
+            row = studio.block_table.get_children()[0]
+            studio.block_table.selection_set(row)
+            studio.root.update()
+            self.assertTrue(any(studio.canvas.itemcget(item, "arrow") == "last"
+                                for item in studio.canvas.find_all() if studio.canvas.type(item) == "line"))

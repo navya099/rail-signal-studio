@@ -2,18 +2,22 @@
 
 from hashlib import sha256
 import json
+from math import dist
 from pathlib import Path
 import sqlite3
 from tempfile import NamedTemporaryFile
 
-from .landxml import number, read_landxml
+from .landxml import number, point_at, read_landxml
+from .topology import connection_positions
 
 
 APP_ID = 0x52535331
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 DATABASE = "project.sqlite"
+LOCATION_EPSILON = 0.000001
+MAX_CONNECTION_GAP_M = 1.0
 
-SCHEMA = """
+SCHEMA_V1 = """
 CREATE TABLE track_revision (
     id INTEGER PRIMARY KEY,
     source_name TEXT NOT NULL,
@@ -49,6 +53,22 @@ CREATE TABLE detection_boundary (
 );
 """
 
+CONNECTION_SCHEMA = """
+CREATE TABLE track_connection (
+    id INTEGER PRIMARY KEY,
+    revision_id INTEGER NOT NULL REFERENCES track_revision(id),
+    host_id INTEGER NOT NULL,
+    host_offset_m REAL NOT NULL CHECK (host_offset_m > 0),
+    branch_id INTEGER NOT NULL CHECK (branch_id <> host_id),
+    branch_end TEXT NOT NULL CHECK (branch_end IN ('start', 'end')),
+    common_side INTEGER NOT NULL CHECK (common_side IN (-1, 1)),
+    UNIQUE (revision_id, host_id, host_offset_m),
+    UNIQUE (revision_id, branch_id, branch_end),
+    FOREIGN KEY (host_id, revision_id) REFERENCES alignment(id, revision_id),
+    FOREIGN KEY (branch_id, revision_id) REFERENCES alignment(id, revision_id)
+)
+"""
+
 
 class Project:
     def __init__(self, directory: Path, *, create=False):
@@ -64,14 +84,16 @@ class Project:
             self.db.execute("PRAGMA foreign_keys = ON")
             if create:
                 self.db.executescript(
-                    f"BEGIN;\n{SCHEMA}\nPRAGMA application_id = {APP_ID};"
-                    f"\nPRAGMA user_version = {SCHEMA_VERSION};\nCOMMIT;"
+                    f"BEGIN;\n{SCHEMA_V1}\nPRAGMA application_id = {APP_ID};"
+                    "\nPRAGMA user_version = 1;\nCOMMIT;"
                 )
-            elif (
-                self.db.execute("PRAGMA application_id").fetchone()[0] != APP_ID
-                or self.db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION
-            ):
+            if self.db.execute("PRAGMA application_id").fetchone()[0] != APP_ID:
                 raise ValueError("지원하는 철도신호 설계실 프로젝트 DB가 아닙니다.")
+            version = self.db.execute("PRAGMA user_version").fetchone()[0]
+            if version == 1:
+                self._migrate_v1()
+            elif version != SCHEMA_VERSION:
+                raise ValueError(f"지원하지 않는 프로젝트 DB 버전입니다 ({version}).")
         except Exception:
             if self.db is not None:
                 self.db.close()
@@ -82,11 +104,42 @@ class Project:
     def close(self):
         self.db.close()
 
+    def _migrate_v1(self):
+        self.db.execute("PRAGMA foreign_keys = OFF")
+        try:
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                if self.db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION:
+                    return
+                self.db.execute(
+                    """CREATE TABLE track_revision_v2 (
+                        id INTEGER PRIMARY KEY,
+                        source_name TEXT NOT NULL,
+                        source_path TEXT NOT NULL,
+                        source_hash TEXT NOT NULL,
+                        coordinate_system TEXT NOT NULL,
+                        parent_id INTEGER REFERENCES track_revision(id)
+                    )"""
+                )
+                self.db.execute(
+                    """INSERT INTO track_revision_v2 (id, source_name, source_path, source_hash, coordinate_system)
+                       SELECT id, source_name, source_path, source_hash, coordinate_system FROM track_revision"""
+                )
+                self.db.execute("DROP TABLE track_revision")
+                self.db.execute("ALTER TABLE track_revision_v2 RENAME TO track_revision")
+                self.db.execute("CREATE UNIQUE INDEX imported_source ON track_revision(source_hash) WHERE parent_id IS NULL")
+                self.db.execute(CONNECTION_SCHEMA)
+                if self.db.execute("PRAGMA foreign_key_check").fetchone():
+                    raise ValueError("기존 프로젝트에 유효하지 않은 선로망 참조가 있습니다.")
+                self.db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        finally:
+            self.db.execute("PRAGMA foreign_keys = ON")
+
     def import_landxml(self, path: Path):
         raw = path.read_bytes()
         digest = sha256(raw).hexdigest()
         existing = self.db.execute(
-            "SELECT id FROM track_revision WHERE source_hash = ?", (digest,)
+            "SELECT id FROM track_revision WHERE source_hash = ? AND parent_id IS NULL", (digest,)
         ).fetchone()
         if existing:
             return existing["id"]
@@ -107,12 +160,12 @@ class Project:
         with self.db:
             cursor = self.db.execute(
                 """INSERT INTO track_revision(source_name, source_path, source_hash, coordinate_system)
-                   VALUES (?, ?, ?, ?) ON CONFLICT(source_hash) DO NOTHING""",
+                   VALUES (?, ?, ?, ?) ON CONFLICT(source_hash) WHERE parent_id IS NULL DO NOTHING""",
                 (path.name, source_path.as_posix(), digest, json.dumps(model.coordinate_system)),
             )
             if cursor.rowcount == 0:
                 return self.db.execute(
-                    "SELECT id FROM track_revision WHERE source_hash = ?", (digest,)
+                    "SELECT id FROM track_revision WHERE source_hash = ? AND parent_id IS NULL", (digest,)
                 ).fetchone()["id"]
             revision_id = cursor.lastrowid
             self.db.executemany(
@@ -129,7 +182,7 @@ class Project:
         return revision_id
 
     def revisions(self):
-        return self.db.execute("SELECT id, source_name FROM track_revision ORDER BY id").fetchall()
+        return self.db.execute("SELECT id, source_name, parent_id FROM track_revision ORDER BY id").fetchall()
 
     def alignments(self, revision_id):
         return self.db.execute(
@@ -146,14 +199,17 @@ class Project:
         if not name:
             raise ValueError("대안 이름을 입력해 주세요.")
         with self.db:
-            cursor = self.db.execute(
-                """INSERT INTO alternative(revision_id, name) VALUES (?, ?)
-                   ON CONFLICT(revision_id, name) DO NOTHING""",
-                (revision_id, name),
-            )
-            if cursor.rowcount == 0:
-                raise ValueError("같은 이름의 대안이 이미 있습니다.")
-            return cursor.lastrowid
+            return self._add_alternative(revision_id, name)
+
+    def _add_alternative(self, revision_id, name):
+        cursor = self.db.execute(
+            """INSERT INTO alternative(revision_id, name) VALUES (?, ?)
+               ON CONFLICT(revision_id, name) DO NOTHING""",
+            (revision_id, name),
+        )
+        if cursor.rowcount == 0:
+            raise ValueError("같은 이름의 대안이 이미 있습니다.")
+        return cursor.lastrowid
 
     def boundaries(self, alternative_id):
         return self.db.execute(
@@ -163,11 +219,93 @@ class Project:
             (alternative_id,),
         ).fetchall()
 
+    def connections(self, revision_id):
+        return self.db.execute(
+            "SELECT * FROM track_connection WHERE revision_id = ? ORDER BY id", (revision_id,)
+        ).fetchall()
+
+    def _fork_revision(self, revision_id, connections):
+        cursor = self.db.execute(
+            """INSERT INTO track_revision(source_name, source_path, source_hash, coordinate_system, parent_id)
+               SELECT source_name, source_path, source_hash, coordinate_system, id
+               FROM track_revision WHERE id = ?""",
+            (revision_id,),
+        )
+        new_revision = cursor.lastrowid
+        alignment_ids = {}
+        for row in self.alignments(revision_id):
+            cursor = self.db.execute(
+                """INSERT INTO alignment(revision_id, name, start_station_m, length_m, plan_points)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (new_revision, row["name"], row["start_station_m"], row["length_m"], row["plan_points"]),
+            )
+            alignment_ids[row["id"]] = cursor.lastrowid
+        for row in self.alternatives(revision_id):
+            new_alternative = self._add_alternative(new_revision, row["name"])
+            self.db.executemany(
+                """INSERT INTO detection_boundary(revision_id, alternative_id, alignment_id, offset_m)
+                   VALUES (?, ?, ?, ?)""",
+                [(new_revision, new_alternative, alignment_ids[b["alignment_id"]], b["offset_m"])
+                 for b in self.boundaries(row["id"])],
+            )
+        self.db.executemany(
+            """INSERT INTO track_connection(revision_id, host_id, host_offset_m, branch_id, branch_end, common_side)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            [(new_revision, alignment_ids[c["host_id"]], c["host_offset_m"], alignment_ids[c["branch_id"]],
+              c["branch_end"], c["common_side"]) for c in connections],
+        )
+        return new_revision
+
+    def add_connection(self, revision_id, host_id, station_m, branch_id, branch_end, common_side):
+        if host_id == branch_id or branch_end not in {"start", "end"} or common_side not in {-1, 1}:
+            raise ValueError("서로 다른 본선과 분기선, 분기선 접속단, 공통측을 지정해 주세요.")
+        station = number(station_m, "분기 측점")
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            alignments = {row["id"]: row for row in self.alignments(revision_id)}
+            if host_id not in alignments or branch_id not in alignments:
+                raise ValueError("같은 선로망 리비전의 선형을 선택해 주세요.")
+            host = alignments[host_id]
+            offset = station - host["start_station_m"]
+            if not LOCATION_EPSILON < offset < host["length_m"] - LOCATION_EPSILON:
+                raise ValueError("분기 측점은 본선의 시작과 끝 사이에 있어야 합니다.")
+            connection = dict(host_id=host_id, host_offset_m=offset, branch_id=branch_id,
+                              branch_end=branch_end, common_side=common_side)
+            attachment = connection_positions(connection, alignments)
+            gap = dist(*(point_at(json.loads(alignments[line]["plan_points"]), position)
+                         for line, position in attachment))
+            if gap > MAX_CONNECTION_GAP_M:
+                raise ValueError(f"본선 측점과 분기선 끝의 평면 이격이 {gap:.2f} m입니다. 최대 1 m까지 연결할 수 있습니다.")
+            existing = self.connections(revision_id)
+            used = [position for row in existing for position in connection_positions(row, alignments)]
+            if any(line == old_line and abs(at - old_at) <= LOCATION_EPSILON
+                   for line, at in attachment for old_line, old_at in used):
+                raise ValueError("지정한 위치에 이미 분기기가 있습니다.")
+            for line, at in attachment:
+                if self.db.execute(
+                    """SELECT 1 FROM detection_boundary
+                       WHERE alignment_id = ? AND ABS(offset_m - ?) <= ?""",
+                    (line, at, LOCATION_EPSILON),
+                ).fetchone():
+                    raise ValueError("분기기 접속점과 검지 경계가 겹칩니다. 경계 위치를 먼저 조정해 주세요.")
+            return self._fork_revision(revision_id, [*existing, connection])
+
+    def remove_connection(self, revision_id, connection_id):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            connections = self.connections(revision_id)
+            remaining = [row for row in connections if row["id"] != connection_id]
+            if len(remaining) == len(connections):
+                raise ValueError("현재 선로망 리비전의 분기기를 선택해 주세요.")
+            return self._fork_revision(revision_id, remaining)
+
     def add_boundary(self, alternative_id, alignment_id, station_m):
         station = number(station_m, "측점")
         with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
             alignment = self.db.execute(
-                """SELECT a.* FROM alignment a JOIN alternative s ON a.revision_id = s.revision_id
+                """SELECT a.revision_id, a.start_station_m, a.length_m
+                   FROM alignment a JOIN alternative s ON a.revision_id = s.revision_id
                    WHERE a.id = ? AND s.id = ?""",
                 (alignment_id, alternative_id),
             ).fetchone()
@@ -178,13 +316,24 @@ class Project:
             if not start - 1e-8 <= station <= end + 1e-8:
                 raise ValueError(f"측점 {start:.3f}~{end:.3f} m 범위에서 입력해 주세요.")
             offset = min(alignment["length_m"], max(0.0, station - start))
+            lines = {row["id"]: row for row in self.db.execute(
+                "SELECT id, length_m FROM alignment WHERE revision_id = ?", (alignment["revision_id"],)
+            )}
+            if any(line == alignment_id and abs(at - offset) <= LOCATION_EPSILON
+                   for connection in self.connections(alignment["revision_id"])
+                   for line, at in connection_positions(connection, lines)):
+                raise ValueError("분기기 접속점에 검지 경계를 놓을 수 없습니다.")
+            if self.db.execute(
+                """SELECT 1 FROM detection_boundary
+                   WHERE alternative_id = ? AND alignment_id = ? AND ABS(offset_m - ?) <= ?""",
+                (alternative_id, alignment_id, offset, LOCATION_EPSILON),
+            ).fetchone():
+                raise ValueError("해당 대안의 같은 위치에 검지 경계가 이미 있습니다.")
             cursor = self.db.execute(
                 """INSERT INTO detection_boundary(revision_id, alternative_id, alignment_id, offset_m)
-                   VALUES (?, ?, ?, ?) ON CONFLICT(alternative_id, alignment_id, offset_m) DO NOTHING""",
+                   VALUES (?, ?, ?, ?)""",
                 (alignment["revision_id"], alternative_id, alignment_id, offset),
             )
-            if cursor.rowcount == 0:
-                raise ValueError("해당 대안의 같은 위치에 검지 경계가 이미 있습니다.")
             return cursor.lastrowid
 
     def remove_boundary(self, alternative_id, boundary_id):

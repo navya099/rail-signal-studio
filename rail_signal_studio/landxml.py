@@ -1,5 +1,6 @@
 """Read the LandXML plan geometry used by the concept design canvas."""
 
+from bisect import bisect_left
 from dataclasses import dataclass
 from math import atan2, ceil, cos, dist, hypot, isfinite, pi, sin
 from xml.etree import ElementTree
@@ -25,6 +26,18 @@ class Alignment:
 class LandXml:
     coordinate_system: dict[str, str]
     alignments: list[Alignment]
+
+
+def point_at(points, offset):
+    """Interpolate a plan coordinate at an offset in the sampled alignment."""
+    right = bisect_left(points, offset, key=lambda point: point[0])
+    if right == 0:
+        return points[0][1:]
+    if right == len(points):
+        return points[-1][1:]
+    start, end = points[right - 1], points[right]
+    fraction = (offset - start[0]) / (end[0] - start[0])
+    return tuple(a + (b - a) * fraction for a, b in zip(start[1:], end[1:]))
 
 
 def number(value, label):
