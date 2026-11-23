@@ -9,7 +9,12 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from .landxml import point_at
 from .project import DATABASE, Project
+from .routes import find_conflicts, find_routes, switch_settings
 from .topology import build_layout
+
+
+def boundary_label(row):
+    return f"{row['name']} {row['start_station_m'] + row['offset_m']:.3f} m · B{row['id']}"
 
 
 class ConnectionDialog(simpledialog.Dialog):
@@ -48,6 +53,87 @@ class ConnectionDialog(simpledialog.Dialog):
         )
 
 
+class RouteDialog(simpledialog.Dialog):
+    def __init__(self, root, boundaries, layout, names, lines):
+        self.boundaries = boundaries
+        self.layout = layout
+        self.lines = lines
+        self.options = []
+        identifier = 1
+        while f"R-{identifier:02d}" in names:
+            identifier += 1
+        self.default_name = f"R-{identifier:02d}"
+        super().__init__(root, title="개념 진로 추가")
+
+    def body(self, frame):
+        self.name = ttk.Entry(frame, width=44)
+        self.name.insert(0, self.default_name)
+        labels = [boundary_label(row) for row in self.boundaries]
+        self.start = ttk.Combobox(frame, state="readonly", values=labels, width=42)
+        self.end = ttk.Combobox(frame, state="readonly", values=labels, width=42)
+        self.start.current(0)
+        self.end.current(1)
+        self.candidate = ttk.Combobox(frame, state="disabled", width=42)
+        self.candidate.bind("<<ComboboxSelected>>", lambda _: self.show_path())
+        for index, (label, widget) in enumerate(
+            (("진로 이름", self.name), ("출발 경계", self.start), ("도착 경계", self.end), ("선택 경로", self.candidate))
+        ):
+            ttk.Label(frame, text=label).grid(row=index, column=0, sticky="w", padx=(0, 8), pady=4)
+            widget.grid(row=index, column=1, sticky="ew", pady=4)
+        for widget in (self.start, self.end):
+            widget.bind("<<ComboboxSelected>>", lambda _: self.clear_options())
+        ttk.Button(frame, text="경로 찾기", command=self.search).grid(row=4, column=1, sticky="e")
+        self.note = tk.StringVar()
+        ttk.Label(frame, textvariable=self.note, wraplength=360).grid(row=5, column=0, columnspan=2, sticky="w")
+        return self.name
+
+    def clear_options(self):
+        self.options = []
+        self.candidate.configure(values=(), state="disabled")
+        self.candidate.set("")
+        self.note.set("")
+
+    def endpoints(self):
+        return self.boundaries[self.start.current()]["id"], self.boundaries[self.end.current()]["id"]
+
+    def search(self):
+        self.clear_options()
+        try:
+            self.options = find_routes(self.layout, *self.endpoints())
+        except ValueError as error:
+            self.note.set(str(error))
+            return
+        if not self.options:
+            self.note.set("두 경계를 연결하는 진로가 없습니다. 선로 연결과 폐색 후보를 확인해 주세요.")
+            return
+        labels = []
+        for index, option in enumerate(self.options, 1):
+            length = sum(span.length_m for span, _ in option.path)
+            sections = " → ".join(map(str, option.sections))
+            labels.append(f"{index} · {length:.1f} m · 검지구간 {sections}")
+        self.candidate.configure(values=labels, state="readonly")
+        self.candidate.current(0)
+        self.show_path()
+
+    def show_path(self):
+        option = self.options[self.candidate.current()]
+        labels = []
+        for line_id, start, end in option.key:
+            line = self.lines[line_id]
+            station = line["start_station_m"]
+            labels.append(f"{line['name']} {station + start:.3f} → {station + end:.3f} m")
+        self.note.set("\n".join(labels[:5]) + (f"\n외 {len(labels) - 5}개 범위" if len(labels) > 5 else ""))
+
+    def validate(self):
+        if not self.name.get().strip() or self.candidate.current() < 0:
+            self.note.set("이름을 입력하고 경로 찾기로 경로를 선택해 주세요.")
+            return False
+        return True
+
+    def apply(self):
+        self.result = self.name.get(), *self.endpoints(), self.options[self.candidate.current()].key
+
+
 class Studio:
     def __init__(self, root):
         self.root = root
@@ -59,6 +145,9 @@ class Studio:
         self.boundaries = []
         self.connections = []
         self.layout = build_layout([], [], [])
+        self.routes = {}
+        self.resolved_routes = {}
+        self.conflicts = []
         self.status = tk.StringVar(value="프로젝트를 만들거나 열어서 시작하세요.")
         self.inspection = tk.StringVar(value="검지 경계를 선택하세요.")
         self.coordinate_note = tk.StringVar()
@@ -152,6 +241,24 @@ class Studio:
         ttk.Label(self.block_tab, textvariable=self.layout_note, wraplength=720).pack(side="bottom", anchor="w")
         self.block_table = self.result_table(
             self.block_tab, (("구간", 70), ("시작", 180), ("종료", 180), ("길이 (m)", 85))
+        )
+        self.route_tab = ttk.Frame(self.tray, padding=6)
+        self.tray.add(self.route_tab, text="진로표")
+        route_actions = ttk.Frame(self.route_tab)
+        route_actions.pack(side="right", padx=(8, 0), fill="y")
+        self.add_route_button = ttk.Button(route_actions, text="진로 추가", command=self.add_route)
+        self.add_route_button.pack(fill="x")
+        self.remove_route_button = ttk.Button(route_actions, text="진로 삭제", command=self.remove_route)
+        self.remove_route_button.pack(fill="x", pady=5)
+        self.route_table = self.result_table(
+            self.route_tab, (("진로", 75), ("출발 경계", 160), ("도착 경계", 160), ("검지구간", 105), ("상태", 85))
+        )
+        self.conflict_tab = ttk.Frame(self.tray, padding=6)
+        self.tray.add(self.conflict_tab, text="상충표")
+        self.conflict_note = tk.StringVar(value="현재 대안에 등록된 진로가 없습니다.")
+        ttk.Label(self.conflict_tab, textvariable=self.conflict_note).pack(side="bottom", anchor="w")
+        self.conflict_table = self.result_table(
+            self.conflict_tab, (("진로 A", 100), ("진로 B", 100), ("공유 검지구간", 170), ("분기기 위치 불일치", 190))
         )
         self.tray.bind("<<NotebookTabChanged>>", lambda _: self.refresh_selection())
         ttk.Label(root, textvariable=self.status, padding=(12, 7)).pack(fill="x")
@@ -327,6 +434,79 @@ class Studio:
             self.table.selection_set(str(selected_id))
             self.table.see(str(selected_id))
         self.refresh_layout()
+        self.refresh_routes()
+        self.refresh_selection()
+
+    def refresh_routes(self, route_id=None):
+        alternative = self.selected(self.alternative, self.alternatives)
+        rows = self.project.routes(alternative["id"]) if alternative else []
+        self.routes = {row["id"]: row for row in rows}
+        self.resolved_routes = {}
+        self.route_table.delete(*self.route_table.get_children())
+        self.conflict_table.delete(*self.conflict_table.get_children())
+        boundaries = {row["id"]: row for row in self.boundaries}
+        options_by_endpoints = {}
+        for row in rows:
+            start, end = row["start_boundary_id"], row["end_boundary_id"]
+            endpoints = start, end
+            if endpoints not in options_by_endpoints:
+                try:
+                    options_by_endpoints[endpoints] = {
+                        option.key: option for option in find_routes(self.layout, start, end)
+                    }
+                except ValueError:
+                    options_by_endpoints[endpoints] = {}
+            key = tuple(tuple(leg) for leg in json.loads(row["path_json"]))
+            path = options_by_endpoints[endpoints].get(key)
+            if path is not None:
+                self.resolved_routes[row["id"]] = path
+            self.route_table.insert("", "end", iid=str(row["id"]), values=(
+                row["name"], boundary_label(boundaries[start]), boundary_label(boundaries[end]),
+                " → ".join(map(str, path.sections)) if path else "",
+                "개념 진로" if path else "재검토 필요",
+            ))
+
+        self.conflicts = find_conflicts(self.resolved_routes, self.connections)
+        for index, conflict in enumerate(self.conflicts):
+            self.conflict_table.insert("", "end", iid=str(index), values=(
+                self.routes[conflict.first_id]["name"], self.routes[conflict.second_id]["name"],
+                ", ".join(map(str, conflict.sections)), ", ".join(f"P{x}" for x in conflict.switches),
+            ))
+        unresolved = len(rows) - len(self.resolved_routes)
+        note = f"개념 상충 {len(self.conflicts)}건 · 검토한 진로 {len(self.resolved_routes)}개"
+        if unresolved:
+            note += f" · 재검토 대상 {unresolved}개 제외"
+        self.conflict_note.set(note)
+        if route_id is not None:
+            self.route_table.selection_set(str(route_id))
+            self.route_table.see(str(route_id))
+
+    def add_route(self):
+        alternative = self.selected(self.alternative, self.alternatives)
+        if not alternative or len(self.boundaries) < 2:
+            return
+        dialog = RouteDialog(self.root, self.boundaries, self.layout, {row["name"] for row in self.routes.values()}, self.lines)
+        if dialog.result is None:
+            return
+        try:
+            route_id = self.project.add_route(alternative["id"], *dialog.result)
+        except (ValueError, sqlite3.Error) as error:
+            self.error(error)
+            return
+        self.refresh_routes(route_id)
+        self.refresh_selection()
+
+    def remove_route(self):
+        alternative = self.selected(self.alternative, self.alternatives)
+        selection = self.route_table.selection()
+        if not alternative or not selection:
+            return
+        try:
+            self.project.remove_route(alternative["id"], int(selection[0]))
+        except sqlite3.Error as error:
+            self.error(error)
+            return
+        self.refresh_routes()
         self.refresh_selection()
 
     def limit_label(self, limit):
@@ -380,7 +560,7 @@ class Studio:
             return
         try:
             self.project.remove_boundary(alternative["id"], int(selection[0]))
-        except sqlite3.Error as error:
+        except (ValueError, sqlite3.Error) as error:
             self.error(error)
             return
         self.refresh_boundaries()
@@ -403,6 +583,16 @@ class Studio:
         elif tab == str(self.block_tab) and self.block_table.selection():
             block = self.layout.blocks[int(self.block_table.selection()[0])]
             self.inspection.set(f"{self.limit_label(block.start)}\n→ {self.limit_label(block.end)}")
+        elif tab == str(self.route_tab) and self.route_table.selection():
+            route_id = int(self.route_table.selection()[0])
+            path = self.resolved_routes.get(route_id)
+            if path is None:
+                self.inspection.set("저장 경로를 현재 배선에서 확인할 수 없습니다.")
+            else:
+                settings = switch_settings(path, self.connections)
+                positions = "\n".join(f"P{key} {setting}" for key, setting in settings.items())
+                length = sum(span.length_m for span, _ in path.path)
+                self.inspection.set(f"{self.routes[route_id]['name']} · {length:.1f} m\n{positions}".rstrip())
         elif row is not None and tab == self.tray.tabs()[0]:
             self.inspection.set(
                 f"{row['name']}\n측점 {row['start_station_m'] + row['offset_m']:.3f} m\n수동 배치"
@@ -415,6 +605,8 @@ class Studio:
         self.remove_button.configure(state="normal" if row is not None else "disabled")
         self.add_connection_button.configure(state="normal" if len(self.alignments) >= 2 else "disabled")
         self.remove_connection_button.configure(state="normal" if self.connection_table.selection() else "disabled")
+        self.add_route_button.configure(state="normal" if len(self.boundaries) >= 2 else "disabled")
+        self.remove_route_button.configure(state="normal" if self.route_table.selection() else "disabled")
         if alignment:
             start = alignment["start_station_m"]
             self.coordinate_note.set(f"{alignment['name']}  ·  측점 {start:.3f}–{start + alignment['length_m']:.3f} m")
@@ -470,8 +662,18 @@ class Studio:
             index = int(self.block_table.selection()[0])
             for span, forward in self.layout.blocks[index].path:
                 self.draw_span(span, screen, "#087c82", forward)
+        if tab == str(self.route_tab) and self.route_table.selection():
+            route = self.resolved_routes.get(int(self.route_table.selection()[0]))
+            if route:
+                for span, forward in route.path:
+                    self.draw_span(span, screen, "#087c82", forward)
+        if tab == str(self.conflict_tab) and self.conflict_table.selection():
+            conflict = self.conflicts[int(self.conflict_table.selection()[0])]
+            for route_id, color, width in ((conflict.first_id, "#087c82", 8), (conflict.second_id, "#a53c16", 4)):
+                for span, forward in self.resolved_routes[route_id].path:
+                    self.draw_span(span, screen, color, forward, width)
 
-    def draw_span(self, span, screen, color, forward=None):
+    def draw_span(self, span, screen, color, forward=None, width=5):
         points = self.geometry[span.alignment_id]
         start = bisect_left(points, span.start_m, key=lambda point: point[0])
         end = bisect_left(points, span.end_m, key=lambda point: point[0])
@@ -482,7 +684,7 @@ class Studio:
         ]
         if forward is False:
             coords.reverse()
-        self.canvas.create_line(*coords, width=5, fill=color, arrow="last" if forward is not None else "none")
+        self.canvas.create_line(*coords, width=width, fill=color, arrow="last" if forward is not None else "none")
 
     def select_marker(self, _event):
         tags = self.canvas.gettags("current")

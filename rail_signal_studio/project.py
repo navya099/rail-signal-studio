@@ -8,11 +8,12 @@ import sqlite3
 from tempfile import NamedTemporaryFile
 
 from .landxml import number, point_at, read_landxml
-from .topology import connection_positions
+from .routes import find_routes
+from .topology import build_layout, connection_positions
 
 
 APP_ID = 0x52535331
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 DATABASE = "project.sqlite"
 LOCATION_EPSILON = 0.000001
 MAX_CONNECTION_GAP_M = 1.0
@@ -69,6 +70,20 @@ CREATE TABLE track_connection (
 )
 """
 
+ROUTE_SCHEMA = """
+CREATE TABLE concept_route (
+    id INTEGER PRIMARY KEY,
+    alternative_id INTEGER NOT NULL REFERENCES alternative(id),
+    name TEXT NOT NULL,
+    start_boundary_id INTEGER NOT NULL,
+    end_boundary_id INTEGER NOT NULL CHECK (end_boundary_id <> start_boundary_id),
+    path_json TEXT NOT NULL,
+    UNIQUE (alternative_id, name),
+    FOREIGN KEY (start_boundary_id, alternative_id) REFERENCES detection_boundary(id, alternative_id),
+    FOREIGN KEY (end_boundary_id, alternative_id) REFERENCES detection_boundary(id, alternative_id)
+)
+"""
+
 
 class Project:
     def __init__(self, directory: Path, *, create=False):
@@ -90,10 +105,12 @@ class Project:
             if self.db.execute("PRAGMA application_id").fetchone()[0] != APP_ID:
                 raise ValueError("지원하는 철도신호 설계실 프로젝트 DB가 아닙니다.")
             version = self.db.execute("PRAGMA user_version").fetchone()[0]
+            if not 1 <= version <= SCHEMA_VERSION:
+                raise ValueError(f"지원하지 않는 프로젝트 DB 버전입니다 ({version}).")
             if version == 1:
                 self._migrate_v1()
-            elif version != SCHEMA_VERSION:
-                raise ValueError(f"지원하지 않는 프로젝트 DB 버전입니다 ({version}).")
+            if version < 3:
+                self._migrate_v2()
         except Exception:
             if self.db is not None:
                 self.db.close()
@@ -109,7 +126,7 @@ class Project:
         try:
             with self.db:
                 self.db.execute("BEGIN IMMEDIATE")
-                if self.db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION:
+                if self.db.execute("PRAGMA user_version").fetchone()[0] >= 2:
                     return
                 self.db.execute(
                     """CREATE TABLE track_revision_v2 (
@@ -131,9 +148,18 @@ class Project:
                 self.db.execute(CONNECTION_SCHEMA)
                 if self.db.execute("PRAGMA foreign_key_check").fetchone():
                     raise ValueError("기존 프로젝트에 유효하지 않은 선로망 참조가 있습니다.")
-                self.db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                self.db.execute("PRAGMA user_version = 2")
         finally:
             self.db.execute("PRAGMA foreign_keys = ON")
+
+    def _migrate_v2(self):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if self.db.execute("PRAGMA user_version").fetchone()[0] >= 3:
+                return
+            self.db.execute("CREATE UNIQUE INDEX boundary_alternative ON detection_boundary(id, alternative_id)")
+            self.db.execute(ROUTE_SCHEMA)
+            self.db.execute("PRAGMA user_version = 3")
 
     def import_landxml(self, path: Path):
         raw = path.read_bytes()
@@ -224,6 +250,42 @@ class Project:
             "SELECT * FROM track_connection WHERE revision_id = ? ORDER BY id", (revision_id,)
         ).fetchall()
 
+    def routes(self, alternative_id):
+        return self.db.execute(
+            "SELECT * FROM concept_route WHERE alternative_id = ? ORDER BY id", (alternative_id,)
+        ).fetchall()
+
+    def add_route(self, alternative_id, name, start_id, end_id, path_key):
+        name = name.strip()
+        if not name:
+            raise ValueError("진로 이름을 입력해 주세요.")
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            alternative = self.db.execute(
+                "SELECT revision_id FROM alternative WHERE id = ?", (alternative_id,)
+            ).fetchone()
+            if alternative is None:
+                raise ValueError("신호 대안을 선택해 주세요.")
+            revision = alternative["revision_id"]
+            layout = build_layout(self.alignments(revision), self.connections(revision), self.boundaries(alternative_id))
+            if not any(candidate.key == path_key for candidate in find_routes(layout, start_id, end_id)):
+                raise ValueError("선택한 경로를 현재 대안에서 찾을 수 없습니다.")
+            return self._insert_route(alternative_id, name, start_id, end_id, path_key)
+
+    def _insert_route(self, alternative_id, name, start_id, end_id, path_key):
+        cursor = self.db.execute(
+            """INSERT INTO concept_route(alternative_id, name, start_boundary_id, end_boundary_id, path_json)
+               VALUES (?, ?, ?, ?, ?) ON CONFLICT(alternative_id, name) DO NOTHING""",
+            (alternative_id, name, start_id, end_id, json.dumps(path_key)),
+        )
+        if cursor.rowcount == 0:
+            raise ValueError("같은 이름의 진로가 이미 있습니다.")
+        return cursor.lastrowid
+
+    def remove_route(self, alternative_id, route_id):
+        with self.db:
+            self.db.execute("DELETE FROM concept_route WHERE alternative_id = ? AND id = ?", (alternative_id, route_id))
+
     def _fork_revision(self, revision_id, connections):
         cursor = self.db.execute(
             """INSERT INTO track_revision(source_name, source_path, source_hash, coordinate_system, parent_id)
@@ -242,12 +304,18 @@ class Project:
             alignment_ids[row["id"]] = cursor.lastrowid
         for row in self.alternatives(revision_id):
             new_alternative = self._add_alternative(new_revision, row["name"])
-            self.db.executemany(
-                """INSERT INTO detection_boundary(revision_id, alternative_id, alignment_id, offset_m)
-                   VALUES (?, ?, ?, ?)""",
-                [(new_revision, new_alternative, alignment_ids[b["alignment_id"]], b["offset_m"])
-                 for b in self.boundaries(row["id"])],
-            )
+            boundary_ids = {}
+            for boundary in self.boundaries(row["id"]):
+                cursor = self.db.execute(
+                    """INSERT INTO detection_boundary(revision_id, alternative_id, alignment_id, offset_m)
+                       VALUES (?, ?, ?, ?)""",
+                    (new_revision, new_alternative, alignment_ids[boundary["alignment_id"]], boundary["offset_m"]),
+                )
+                boundary_ids[boundary["id"]] = cursor.lastrowid
+            for route in self.routes(row["id"]):
+                path = [(alignment_ids[line], start, end) for line, start, end in json.loads(route["path_json"])]
+                self._insert_route(new_alternative, route["name"], boundary_ids[route["start_boundary_id"]],
+                                   boundary_ids[route["end_boundary_id"]], path)
         self.db.executemany(
             """INSERT INTO track_connection(revision_id, host_id, host_offset_m, branch_id, branch_end, common_side)
                VALUES (?, ?, ?, ?, ?, ?)""",
@@ -338,6 +406,13 @@ class Project:
 
     def remove_boundary(self, alternative_id, boundary_id):
         with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if self.db.execute(
+                """SELECT 1 FROM concept_route WHERE alternative_id = ?
+                   AND (start_boundary_id = ? OR end_boundary_id = ?)""",
+                (alternative_id, boundary_id, boundary_id),
+            ).fetchone():
+                raise ValueError("이 경계를 출발·도착점으로 쓰는 진로를 먼저 삭제해 주세요.")
             self.db.execute(
                 "DELETE FROM detection_boundary WHERE id = ? AND alternative_id = ?",
                 (boundary_id, alternative_id),

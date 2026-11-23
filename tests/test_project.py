@@ -1,4 +1,5 @@
 from pathlib import Path
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -35,6 +36,42 @@ class LandXmlTests(unittest.TestCase):
 
 
 class ProjectTests(unittest.TestCase):
+    def test_routes_persist_and_follow_revision_forks(self):
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            project = Project(directory, create=True)
+            try:
+                imported = project.import_landxml(SAMPLE)
+                main, siding = [row["id"] for row in project.alignments(imported)]
+                revision = project.add_connection(imported, main, 1100, siding, "start", -1)
+                main, siding = [row["id"] for row in project.alignments(revision)]
+                alternative = project.alternatives(revision)[0]["id"]
+                start = project.add_boundary(alternative, main, 1050)
+                end = project.add_boundary(alternative, siding, 1150)
+                key = ((main, 50, 100), (siding, 0, 150))
+                route_id = project.add_route(alternative, "R-01", start, end, key)
+                with self.assertRaisesRegex(ValueError, "먼저 삭제"):
+                    project.remove_boundary(alternative, start)
+                with self.assertRaisesRegex(ValueError, "찾을 수 없습니다"):
+                    project.add_route(alternative, "R-02", end, start, key)
+                new_revision = project.remove_connection(revision, project.connections(revision)[0]["id"])
+                new_alternative = project.alternatives(new_revision)[0]["id"]
+            finally:
+                project.close()
+            project = Project(directory)
+            try:
+                row, = project.routes(alternative)
+                self.assertEqual(row["id"], route_id)
+                copied, = project.routes(new_alternative)
+                new_main, new_siding = [row["id"] for row in project.alignments(new_revision)]
+                self.assertEqual(json.loads(copied["path_json"]), [[new_main, 50, 100], [new_siding, 0, 150]])
+                self.assertIn(copied["start_boundary_id"], [row["id"] for row in project.boundaries(new_alternative)])
+                project.remove_route(alternative, route_id)
+                project.remove_boundary(alternative, start)
+                self.assertEqual(len(project.routes(new_alternative)), 1)
+            finally:
+                project.close()
+
     def test_migrates_a_populated_v1_project(self):
         with tempfile.TemporaryDirectory() as folder:
             directory = Path(folder)

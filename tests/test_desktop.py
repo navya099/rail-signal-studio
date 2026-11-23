@@ -4,7 +4,7 @@ import tkinter as tk
 import unittest
 from unittest.mock import patch
 
-from rail_signal_studio.app import ConnectionDialog, Studio
+from rail_signal_studio.app import ConnectionDialog, RouteDialog, Studio
 
 
 SAMPLE = Path(__file__).resolve().parents[1] / "examples" / "sample-line.xml"
@@ -84,4 +84,32 @@ class DesktopTests(unittest.TestCase):
             studio.block_table.selection_set(row)
             studio.root.update()
             self.assertTrue(any(studio.canvas.itemcget(item, "arrow") == "last"
+                                for item in studio.canvas.find_all() if studio.canvas.type(item) == "line"))
+
+            studio.tray.select(0)
+            studio.station.insert(0, "1050")
+            studio.add_boundary()
+            studio.alignment.current(1)
+            studio.station.insert(0, "1150")
+            studio.add_boundary()
+            studio.tray.select(studio.route_tab)
+
+            def submit_route(end_index):
+                for widget in studio.root.winfo_children():
+                    if isinstance(widget, RouteDialog):
+                        widget.end.current(end_index)
+                        widget.search()
+                        widget.ok()
+                        return
+
+            for end_index in (1, 2):
+                studio.root.after(30, submit_route, end_index)
+                studio.add_route_button.invoke()
+            self.assertEqual(len(studio.route_table.get_children()), 2)
+            conflict, = studio.conflict_table.get_children()
+            self.assertIn("P", studio.conflict_table.set(conflict, "c3"))
+            studio.tray.select(studio.conflict_tab)
+            studio.conflict_table.selection_set(conflict)
+            studio.root.update()
+            self.assertTrue(any(studio.canvas.itemcget(item, "fill") == "#a53c16"
                                 for item in studio.canvas.find_all() if studio.canvas.type(item) == "line"))
