@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<LandXML xmlns="http://www.landxml.org/schema/LandXML-1.2" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.landxml.org/schema/LandXML-1.2 http://www.landxml.org/schema/LandXML-1.2/LandXML-1.2.xsd" version="1.2" date="2026-11-23" time="21:00:00">
+  <Units>
+    <Metric areaUnit="squareMeter" linearUnit="meter" volumeUnit="cubicMeter" temperatureUnit="celsius" pressureUnit="milliBars" diameterUnit="millimeter" angularUnit="decimal degrees" directionUnit="decimal degrees"/>
+  </Units>
+  <Project name="Rail Signal Studio sample"/>
+  <Application name="CivilCraft" manufacturer="CadCraft" version="lab" manufacturerURL="https://getcadcraft.com"/>
+  <Alignments name="Rail Signal Studio sample">
+    <Alignment name="Main" length="1440.203965" staStart="1000">
+      <CoordGeom>
+        <Line staStart="1000" length="516.970097"><Start>2000 1000</Start><End>2000 1516.970097</End></Line>
+        <Spiral rot="ccw" spiType="clothoid" length="100" radiusStart="INF" radiusEnd="400" staStart="1516.970097" theta="7.16197244" totalX="99.843863" totalY="4.162019" tanLong="66.721312" tanShort="33.383016" constant="200"><Start>2000 1516.970097</Start><PI>2000 1583.691409</PI><End>2004.162019 1616.81396</End></Spiral>
+        <Curve rot="ccw" crvType="arc" radius="400" length="167.400444" staStart="1616.970097" chord="166.181488" delta="23.97834726" tangent="84.943631" external="8.919821" midOrd="8.725252"><Start>2004.162019 1616.81396</Start><Center>2401.041086 1566.944066</Center><End>2058.679733 1773.798373</End><PI>2014.752343 1701.094832</PI></Curve>
+        <Spiral rot="ccw" spiType="clothoid" length="80" radiusStart="400" radiusEnd="INF" staStart="1784.37054" theta="5.72957795" totalX="79.920037" totalY="2.664763" tanLong="53.361297" tanShort="26.69209" constant="178.885438"><Start>2058.679733 1773.798373</Start><PI>2072.483167 1796.644223</PI><End>2104.499945 1839.33326</End></Spiral>
+        <Line staStart="1864.37054" length="575.833425"><Start>2104.499945 1839.33326</Start><End>2450 2300</End></Line>
+      </CoordGeom>
+    </Alignment>
+    <Alignment name="Siding" length="452.839681" staStart="1000">
+      <CoordGeom>
+        <Line staStart="1000" length="51.419841"><Start>2000 1100</Start><End>2012 1150</End></Line>
+        <Line staStart="1051.419841" length="350"><Start>2012 1150</Start><End>2012 1500</End></Line>
+        <Line staStart="1401.419841" length="51.419841"><Start>2012 1500</Start><End>2000 1550</End></Line>
+      </CoordGeom>
+    </Alignment>
+  </Alignments>
+</LandXML>
