@@ -13,7 +13,7 @@ from .topology import build_layout, connection_positions
 
 
 APP_ID = 0x52535331
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 DATABASE = "project.sqlite"
 LOCATION_EPSILON = 0.000001
 MAX_CONNECTION_GAP_M = 1.0
@@ -84,6 +84,16 @@ CREATE TABLE concept_route (
 )
 """
 
+SIMULATION_SCHEMA = """
+CREATE TABLE simulation_run (
+    id INTEGER PRIMARY KEY,
+    alternative_id INTEGER NOT NULL REFERENCES alternative(id),
+    recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    inputs_json TEXT NOT NULL,
+    samples_json TEXT NOT NULL
+)
+"""
+
 
 class Project:
     def __init__(self, directory: Path, *, create=False):
@@ -111,6 +121,8 @@ class Project:
                 self._migrate_v1()
             if version < 3:
                 self._migrate_v2()
+            if version < 4:
+                self._migrate_v3()
         except Exception:
             if self.db is not None:
                 self.db.close()
@@ -160,6 +172,14 @@ class Project:
             self.db.execute("CREATE UNIQUE INDEX boundary_alternative ON detection_boundary(id, alternative_id)")
             self.db.execute(ROUTE_SCHEMA)
             self.db.execute("PRAGMA user_version = 3")
+
+    def _migrate_v3(self):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if self.db.execute("PRAGMA user_version").fetchone()[0] >= 4:
+                return
+            self.db.execute(SIMULATION_SCHEMA)
+            self.db.execute("PRAGMA user_version = 4")
 
     def import_landxml(self, path: Path):
         raw = path.read_bytes()
@@ -253,6 +273,19 @@ class Project:
     def routes(self, alternative_id):
         return self.db.execute(
             "SELECT * FROM concept_route WHERE alternative_id = ? ORDER BY id", (alternative_id,)
+        ).fetchall()
+
+    def add_simulation_run(self, alternative_id, inputs, samples):
+        with self.db:
+            cursor = self.db.execute(
+                "INSERT INTO simulation_run(alternative_id, inputs_json, samples_json) VALUES (?, ?, ?)",
+                (alternative_id, json.dumps(inputs, allow_nan=False), json.dumps(samples, allow_nan=False)),
+            )
+            return cursor.lastrowid
+
+    def simulation_runs(self, alternative_id):
+        return self.db.execute(
+            "SELECT * FROM simulation_run WHERE alternative_id = ? ORDER BY id DESC", (alternative_id,)
         ).fetchall()
 
     def add_route(self, alternative_id, name, start_id, end_id, path_key):

@@ -1,0 +1,307 @@
+"""Local OSRD v1.3.5 adapter for concept-level single-train studies."""
+
+from collections import defaultdict
+from dataclasses import dataclass
+from http.cookiejar import CookieJar
+from math import floor, isfinite
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode, urlsplit
+from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from uuid import uuid4
+import json
+
+from .landxml import number, point_at
+from .routes import RoutePath, switch_settings
+from .topology import connection_positions
+
+
+OSRD_VERSION = "v1.3.5"
+DEFAULT_URL = "http://127.0.0.1:4000/api"
+FORWARD = "START_TO_STOP"
+REVERSE = "STOP_TO_START"
+
+
+def mm(metres):
+    return floor(metres * 1000 + 0.5)
+
+
+@dataclass
+class Study:
+    railjson: dict
+    schedule: dict
+    expected_path: list
+
+
+def build_study(alignments, connections, layout, route, name, stock, speed_kmh):
+    speed = number(speed_kmh, "제한속도")
+    if speed <= 0:
+        raise ValueError("제한속도는 0 km/h보다 커야 합니다.")
+    stock = stock.strip()
+    if not stock:
+        raise ValueError("로컬 OSRD에 등록된 비전기 차량 이름을 입력해 주세요.")
+    if layout.issues:
+        raise ValueError("폐색 후보 탭의 검토 항목을 해결한 뒤 OSRD를 실행해 주세요.")
+
+    lines = {row["id"]: row for row in alignments}
+    points = {row["id"]: json.loads(row["plan_points"]) for row in alignments}
+    cuts = {key: {0.0, row["length_m"]} for key, row in lines.items()}
+    connections_at = [(row, *connection_positions(row, lines)) for row in connections]
+    connected = {point for _, host, branch in connections_at for point in (host, branch)}
+    aliases = {branch: host for _, host, branch in connections_at}
+    for _, (line, offset), _ in connections_at:
+        cuts[line].add(offset)
+
+    # OSRD's geometry is only for display here. RailJSON track lengths continue
+    # to use the original LandXML distances, independent of these coordinates.
+    east0, north0 = next(iter(points.values()))[0][1:]
+    track_sections = []
+    tracks = defaultdict(list)
+    endpoints = {}
+    for line, distances in sorted(cuts.items()):
+        distances = sorted(distances)
+        for index, (start, end) in enumerate(zip(distances, distances[1:]), 1):
+            track_id = f"T{line}_{index}"
+            length = (mm(end) - mm(start)) / 1000
+            if length <= 0:
+                raise ValueError("OSRD에서 1 mm 미만으로 반올림되는 선로가 있습니다.")
+            tracks[line].append((start, end, track_id))
+            endpoints[line, start, "BEGIN"] = {"track": track_id, "endpoint": "BEGIN"}
+            endpoints[line, end, "END"] = {"track": track_id, "endpoint": "END"}
+
+            def endpoint(offset):
+                other_line, other_offset = aliases.get((line, offset), (line, offset))
+                return point_at(points[other_line], other_offset)
+
+            coords = [endpoint(start), *(p[1:] for p in points[line] if start < p[0] < end), endpoint(end)]
+            geo = [[(e - east0) / 111_320, (n - north0) / 111_320] for e, n in coords]
+            if any(abs(x) > 180 or abs(y) > 90 for x, y in geo):
+                raise ValueError("선형의 좌표 범위가 너무 커 OSRD 개략 도면으로 변환할 수 없습니다.")
+            track_sections.append({
+                "id": track_id, "length": length, "curves": [], "slopes": [], "loading_gauge_limits": [],
+                "geo": {"type": "LineString", "coordinates": geo}, "extensions": {},
+            })
+
+    def location(line, offset, *, ending=False):
+        for start, end, track_id in tracks[line]:
+            if start < offset < end or offset == (end if ending else start):
+                return track_id, mm(offset) - mm(start)
+        raise ValueError("OSRD 선로에서 진로 측점을 찾을 수 없습니다.")
+
+    switches = []
+    for row, (line, offset), (branch_line, branch_offset) in connections_at:
+        common = "END" if row["common_side"] == -1 else "BEGIN"
+        other = "BEGIN" if common == "END" else "END"
+        branch_side = "BEGIN" if row["branch_end"] == "start" else "END"
+        switches.append({
+            "id": f"P{row['id']}", "switch_type": "point_switch", "group_change_delay": 0,
+            "ports": {"A": endpoints[line, offset, common], "B1": endpoints[line, offset, other],
+                      "B2": endpoints[branch_line, branch_offset, branch_side]},
+        })
+
+    buffer_stops = []
+    waypoints = {}
+    occupied_offsets = defaultdict(set)
+    track_lengths = {row["id"]: row["length"] for row in track_sections}
+    for line, row in lines.items():
+        for offset in (0.0, row["length_m"]):
+            if (line, offset) in connected:
+                continue
+            track_id, offset_mm = location(line, offset, ending=offset != 0)
+            end = "end" if offset else "start"
+            marker = {"id": f"BS{line}_{end}", "track": track_id, "position": offset_mm / 1000}
+            buffer_stops.append(marker)
+            waypoints[line, offset] = {"id": marker["id"], "type": "BufferStop"}
+            occupied_offsets[track_id].add(offset_mm)
+
+    detectors = []
+    for limit in {limit for section in layout.sections for limit in section.limits}:
+        if limit.point in waypoints:
+            continue
+        track_id, offset_mm = location(*limit.point)
+        if offset_mm in (0, mm(track_lengths[track_id])) or offset_mm in occupied_offsets[track_id]:
+            raise ValueError("검지 경계가 OSRD의 1 mm 단위에서 다른 경계 또는 선로 끝과 겹칩니다.")
+        marker = {"id": f"D{limit.boundary_id}", "track": track_id, "position": offset_mm / 1000}
+        detectors.append(marker)
+        waypoints[limit.point] = {"id": marker["id"], "type": "Detector"}
+        occupied_offsets[track_id].add(offset_mm)
+
+    signals = []
+    for detector in sorted(detectors, key=lambda row: row["id"]):
+        track_id, position = detector["track"], mm(detector["position"])
+        nearby = occupied_offsets[track_id] | {0, mm(track_lengths[track_id])}
+        for direction, sign in ((FORWARD, -1), (REVERSE, 1)):
+            gap = min(abs(offset - position) for offset in nearby if (offset - position) * sign > 0)
+            if gap < 2:
+                raise ValueError("검지 경계 간격이 좁아 OSRD 모의용 신호를 배치할 수 없습니다.")
+            signals.append({
+                "id": f"S{detector['id']}_{sign}", "track": track_id, "direction": direction,
+                "position": (position + sign * min(20_000, gap // 3 or 1)) / 1000, "sight_distance": 400,
+                "logical_signals": [{"signaling_system": "BAL", "next_signaling_systems": ["BAL"],
+                                     "settings": {"Nf": "true"}, "default_parameters": {"jaune_cli": "false"},
+                                     "conditional_parameters": []}],
+            })
+
+    osrd_routes = [{
+        "id": f"R{i}", "entry_point": waypoints[block.start.point], "exit_point": waypoints[block.end.point],
+        "entry_point_direction": FORWARD if block.path[0][1] else REVERSE, "release_detectors": [],
+        "switches_directions": {f"P{key}": "A_B1" if setting == "본선" else "A_B2"
+                                for key, setting in switch_settings(RoutePath((block,)), connections).items()},
+    } for i, block in enumerate(layout.blocks, 1)]
+
+    path = []
+    for span, forward in route.path:
+        track_id, start = location(span.alignment_id, span.start_m)
+        end_track, end = location(span.alignment_id, span.end_m, ending=True)
+        if end_track != track_id or end <= start:
+            raise ValueError("OSRD 1 mm 단위에서 진로에 유효하지 않은 선로 범위가 있습니다.")
+        if path and path[-1][0] == track_id:
+            _, previous_begin, previous_end, direction = path[-1]
+            path[-1] = (track_id, min(start, previous_begin), max(end, previous_end), direction)
+        else:
+            path.append((track_id, start, end, FORWARD if forward else REVERSE))
+
+    first, last = path[0], path[-1]
+    locations = [(first[0], first[1] if first[3] == FORWARD else first[2])]
+    locations.extend((track, start + (end - start) // 2) for track, start, end, _ in path if end - start > 1)
+    locations.append((last[0], last[2] if last[3] == FORWARD else last[1]))
+    schedule = {
+        "train_name": name, "rolling_stock_name": stock, "start_time": 0,
+        "constraint_distribution": "STANDARD",
+        "path": [{"key": f"wp{i}", "location": {"type": "track_offset", "track": track, "offset": offset}}
+                 for i, (track, offset) in enumerate(locations)],
+        "schedule": [{"at": f"wp{len(locations) - 1}", "stop_for": "PT0S"}],
+    }
+    railjson = {
+        "version": "3.5.3", "track_sections": track_sections, "switches": switches,
+        "detectors": sorted(detectors, key=lambda row: row["id"]), "buffer_stops": buffer_stops,
+        "routes": osrd_routes, "signals": signals,
+        "speed_sections": [{
+            "id": "concept_speed", "speed_limit": speed / 3.6, "speed_limit_by_tag": {},
+            "track_ranges": [{"track": row["id"], "begin": 0.0, "end": row["length"], "applicable_directions": "BOTH"}
+                             for row in track_sections],
+        }],
+        "operational_points": [], "extended_switch_types": [], "neutral_sections": [],
+        "electrifications": [], "level_crossings": [],
+    }
+    return Study(railjson, schedule, path)
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *_):
+        return None
+
+
+class OsrdHttpError(ValueError):
+    def __init__(self, status, path, detail):
+        self.status = status
+        super().__init__(f"로컬 OSRD HTTP {status} ({path}) · {detail}")
+
+
+def object_id(value):
+    if type(value) is not int or value <= 0:
+        raise ValueError(f"OSRD {OSRD_VERSION} 응답의 항목 ID가 유효하지 않습니다.")
+    return value
+
+
+class OsrdClient:
+    def __init__(self, url):
+        parsed = urlsplit(url.strip())
+        if (parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "::1", "localhost"}
+                or parsed.username is not None or parsed.query or parsed.fragment):
+            raise ValueError("OSRD 주소는 이 PC의 HTTP 주소여야 합니다.")
+        # Accessing .port also validates malformed ports before a request is sent.
+        _ = parsed.port
+        self.url = url.strip().rstrip("/")
+        self.gateway = f"http://{parsed.netloc}" if parsed.path.rstrip("/") == "/api" else None
+        self.opener = build_opener(ProxyHandler({}), NoRedirect(), HTTPCookieProcessor(CookieJar()))
+
+    def request(self, method, path, payload=None, timeout=60, *, base=None):
+        data = None if payload is None else json.dumps(payload).encode("utf-8")
+        request = Request((base or self.url) + path, data, {"Content-Type": "application/json"}, method=method)
+        try:
+            with self.opener.open(request, timeout=timeout) as response:
+                return None if response.status == 204 else json.load(response)
+        except HTTPError as error:
+            with error:
+                detail = error.read(2048).decode("utf-8", errors="replace").strip()
+            raise OsrdHttpError(error.code, path.split("?")[0], detail[:350]) from error
+        except (URLError, TimeoutError, OSError) as error:
+            raise ValueError(f"로컬 OSRD에 연결할 수 없습니다 ({error}).") from error
+        except (UnicodeError, json.JSONDecodeError) as error:
+            raise ValueError("OSRD 응답을 읽을 수 없습니다. API 주소와 버전을 확인해 주세요.") from error
+
+    def run(self, study):
+        infra_id = set_id = None
+        temporary_name = "Rail Signal Studio " + uuid4().hex[:10]
+        cleanup_notes = []
+        try:
+            query = urlencode({"name": temporary_name, "generate_data": "true"})
+            import_path = f"/infra/railjson?{query}"
+            try:
+                infra = self.request("POST", import_path, study.railjson)
+            except OsrdHttpError as error:
+                if error.status not in (401, 403) or self.gateway is None:
+                    raise
+                login = self.request("POST", "/auth/provider/mock/login", {}, base=self.gateway)
+                if login.get("type") != "success":
+                    raise ValueError("로컬 OSRD 게이트웨이의 개발용 로그인에 실패했습니다.")
+                infra = self.request("POST", import_path, study.railjson)
+            infra_id = object_id(infra["infra"])
+            set_id = object_id(self.request("POST", "/train_schedule_sets/", {
+                "name": temporary_name, "description": "Temporary concept study",
+                "published": False, "timetable_type": "CALENDAR",
+            })["id"])
+            train, = self.request("POST", f"/train_schedule_sets/{set_id}/train_schedules", [study.schedule])
+            query = urlencode({"infra_id": infra_id})
+            prefix = f"/train_schedules/{object_id(train['id'])}"
+            path = self.request("GET", f"{prefix}/path?{query}")
+            if path["status"] != "success":
+                details = path.get("error_type") or path.get("failed_status") or path["status"]
+                raise ValueError(f"OSRD 경로 계산 실패 · {details}")
+            actual = [(row["track_section"], row["begin"], row["end"], row["direction"])
+                      for row in path["path"]["track_section_ranges"]]
+            if actual != study.expected_path:
+                raise ValueError("OSRD가 계획 진로와 다른 경로를 선택했습니다.")
+            result = self.request("GET", f"{prefix}/simulation?{query}")
+            if result["status"] != "success":
+                detail = result.get("core_error") or result.get("pathfinding_failed")
+                raise ValueError(f"OSRD 운전시분 계산 실패 · {str(detail or result['status'])[:300]}")
+            samples = read_samples(result["final_output"])
+            if abs(samples[-1][1] - sum(end - start for _, start, end, _ in actual)) > 2:
+                raise ValueError("OSRD 운전 결과의 최종 거리가 선택한 진로와 일치하지 않습니다.")
+        except (KeyError, TypeError, IndexError, AttributeError) as error:
+            failure = ValueError(f"OSRD {OSRD_VERSION} 응답 형식을 확인해 주세요.")
+            failure.__cause__ = error
+        except ValueError as error:
+            failure = error
+        else:
+            failure = None
+        finally:
+            for path, key in (("/train_schedule_sets/", set_id), ("/infra/", infra_id)):
+                if key is not None:
+                    try:
+                        self.request("DELETE", path + str(key) + ("/" if path == "/infra/" else ""), timeout=5)
+                    except ValueError:
+                        cleanup_notes.append(f"{path}{key}")
+        if failure is not None:
+            if cleanup_notes:
+                raise ValueError(f"{failure} · OSRD 임시 항목 정리 실패 {', '.join(cleanup_notes)}") from failure
+            raise failure
+        return samples, cleanup_notes
+
+
+def read_samples(output):
+    times, positions, speeds = (output[key] for key in ("times", "positions", "speeds"))
+    if not (2 <= len(times) == len(positions) == len(speeds)) or times[0] != 0 or positions[0] != 0:
+        raise ValueError("OSRD 응답에 유효한 시공간 표본이 없습니다.")
+    previous_time = previous_position = 0
+    samples = []
+    for time, position, speed in zip(times, positions, speeds):
+        if (type(time) is not int or type(position) is not int or time < previous_time or position < previous_position
+                or type(speed) not in (int, float) or not isfinite(speed) or speed < 0):
+            raise ValueError("OSRD 응답에 유효하지 않은 시공간 표본이 있습니다.")
+        previous_time, previous_position = time, position
+        samples.append((time, position, speed))
+    if not previous_time or not previous_position:
+        raise ValueError("OSRD 운전시분 또는 거리가 0입니다.")
+    return samples

@@ -8,6 +8,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from .landxml import point_at
+from .operations import Operations
 from .project import DATABASE, Project
 from .routes import find_conflicts, find_routes, switch_settings
 from .topology import build_layout
@@ -260,6 +261,8 @@ class Studio:
         self.conflict_table = self.result_table(
             self.conflict_tab, (("진로 A", 100), ("진로 B", 100), ("공유 검지구간", 170), ("분기기 위치 불일치", 190))
         )
+        self.operations = Operations(self)
+        self.tray.add(self.operations, text="운영 검토")
         self.tray.bind("<<NotebookTabChanged>>", lambda _: self.refresh_selection())
         ttk.Label(root, textvariable=self.status, padding=(12, 7)).pack(fill="x")
         self.refresh_selection()
@@ -278,11 +281,17 @@ class Studio:
         return table
 
     def close(self):
+        if self.operations.busy:
+            self.error("OSRD 계산이 끝난 뒤 프로그램을 닫아 주세요.")
+            return
         if self.project:
             self.project.close()
         self.root.destroy()
 
     def open_project(self, *, create=False):
+        if self.operations.busy:
+            self.error("OSRD 계산이 끝난 뒤 다른 프로젝트를 열어 주세요.")
+            return
         if create:
             chosen = filedialog.askdirectory(title="프로젝트를 저장할 폴더 선택", parent=self.root)
             if not chosen:
@@ -480,6 +489,7 @@ class Studio:
         if route_id is not None:
             self.route_table.selection_set(str(route_id))
             self.route_table.see(str(route_id))
+        self.operations.refresh()
 
     def add_route(self):
         alternative = self.selected(self.alternative, self.alternatives)

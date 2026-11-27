@@ -1,5 +1,6 @@
 from pathlib import Path
 import tempfile
+import time
 import tkinter as tk
 import unittest
 from unittest.mock import patch
@@ -113,3 +114,20 @@ class DesktopTests(unittest.TestCase):
             studio.root.update()
             self.assertTrue(any(studio.canvas.itemcget(item, "fill") == "#a53c16"
                                 for item in studio.canvas.find_all() if studio.canvas.type(item) == "line"))
+
+            operations = studio.operations
+            studio.tray.select(operations)
+            operations.stock.insert(0, "DMU Regional train")
+            with patch("rail_signal_studio.operations.OsrdClient") as client:
+                client.return_value.run.return_value = ([(0, 0, 0), (20_000, 300_000, 0)], [])
+                operations.run_button.invoke()
+                deadline = time.monotonic() + 3
+                while operations.busy and time.monotonic() < deadline:
+                    studio.root.update()
+                    time.sleep(0.01)
+            self.assertFalse(operations.busy)
+            row, = operations.table.get_children()
+            self.assertEqual(operations.table.set(row, "c3"), "20.0 s")
+            operations.chart_button.invoke()
+            studio.root.update()
+            self.assertTrue(any(isinstance(widget, tk.Toplevel) for widget in operations.winfo_children()))
