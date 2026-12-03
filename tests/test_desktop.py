@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from rail_signal_studio.app import ConnectionDialog, RouteDialog, Studio
+from rail_signal_studio.traffic import TrafficDialog
 
 
 SAMPLE = Path(__file__).resolve().parents[1] / "examples" / "sample-line.xml"
@@ -131,3 +132,34 @@ class DesktopTests(unittest.TestCase):
             operations.chart_button.invoke()
             studio.root.update()
             self.assertTrue(any(isinstance(widget, tk.Toplevel) for widget in operations.winfo_children()))
+
+            traffic = studio.traffic
+            studio.tray.select(traffic)
+
+            def submit_traffic():
+                for widget in studio.root.winfo_children():
+                    if isinstance(widget, TrafficDialog):
+                        widget.ok()
+                        return
+
+            result = {
+                "first_free_s": 40,
+                "tested_grid_points": 5,
+                "requested_conflicts": [{"type": "Routing", "start_ms": 30_000, "end_ms": 32_000,
+                                         "requirements": [{"zone": "zone.1", "start_ms": 30_000, "end_ms": 32_000}]}],
+            }
+            with patch("rail_signal_studio.traffic.OsrdClient") as client:
+                client.return_value.run_pair.return_value = result, []
+                studio.root.after(30, submit_traffic)
+                traffic.run_button.invoke()
+                deadline = time.monotonic() + 3
+                while operations.busy and time.monotonic() < deadline:
+                    studio.root.update()
+                    time.sleep(0.01)
+            self.assertFalse(operations.busy)
+            row, = traffic.table.get_children()
+            self.assertEqual(traffic.table.set(row, "c3"), "1건")
+            self.assertEqual(traffic.table.set(row, "c4"), "40초")
+            traffic.detail_button.invoke()
+            studio.root.update()
+            self.assertTrue(any(isinstance(widget, tk.Toplevel) for widget in traffic.winfo_children()))

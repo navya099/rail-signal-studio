@@ -6,7 +6,7 @@ from threading import Thread
 import unittest
 from urllib.parse import parse_qs, urlsplit
 
-from rail_signal_studio.osrd import OsrdClient, Study, build_study, read_samples
+from rail_signal_studio.osrd import GapSearch, OsrdClient, Study, StudyCancelled, build_study, read_samples
 from rail_signal_studio.project import Project
 from rail_signal_studio.routes import find_routes
 from rail_signal_studio.topology import build_layout
@@ -61,6 +61,9 @@ class StudyTests(unittest.TestCase):
                 snapshot = {"route_name": "R-01", "engine": "v1.3.5"}
                 samples = [(0, 0, 0), (20_000, 200_000, 0)]
                 result = project.add_simulation_run(alternative, snapshot, samples)
+                traffic_inputs = {"route_names": ["R-01", "R-01"], "requested_s": 20}
+                traffic_result = {"first_free_s": 40, "requested_conflicts": []}
+                project.add_traffic_run(alternative, traffic_inputs, traffic_result)
             finally:
                 project.close()
             with_project = Project(Path(path))
@@ -70,6 +73,10 @@ class StudyTests(unittest.TestCase):
                 self.assertEqual(json.loads(row["inputs_json"]), snapshot)
                 self.assertEqual(json.loads(row["samples_json"])[-1], [20_000, 200_000, 0])
                 self.assertEqual(with_project.simulation_runs(1), [])
+                row, = with_project.traffic_runs(alternative)
+                self.assertEqual(json.loads(row["inputs_json"]), traffic_inputs)
+                self.assertEqual(json.loads(row["result_json"]), traffic_result)
+                self.assertEqual(with_project.traffic_runs(1), [])
             finally:
                 with_project.close()
 
@@ -81,9 +88,10 @@ class StudyTests(unittest.TestCase):
 class OsrdContractTests(unittest.TestCase):
     expected = ("T1_1", 1000, 101_000, "START_TO_STOP")
 
-    def start_api(self, *, mismatch=False):
+    def start_api(self, *, mismatch=False, blocked_gaps=(0, 20), occupancy=True, include_second=True):
         requests = []
         expected = self.expected
+        state = {"gap": 0, "linked": False}
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *_):
@@ -92,7 +100,8 @@ class OsrdContractTests(unittest.TestCase):
             def serve(self):
                 path = urlsplit(self.path)
                 body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
-                requests.append((self.command, path.path, parse_qs(path.query), json.loads(body) if body else None))
+                payload = json.loads(body) if body else None
+                requests.append((self.command, path.path, parse_qs(path.query), payload))
                 cookie = {}
                 if path.path == "/auth/provider/mock/login":
                     status, response = 200, {"type": "success"}
@@ -101,17 +110,42 @@ class OsrdContractTests(unittest.TestCase):
                     status, response = 401, {}
                 elif self.command == "DELETE":
                     status, response = 204, None
+                elif path.path == "/api/train_schedule_sets/34/train_schedules":
+                    status, response = 201, [{"id": 56}]
+                    if len(payload) == 2:
+                        state["gap"] = payload[1]["start_time"] // 1000
+                        response = [{"id": 57, **payload[1]}, {"id": 56, **payload[0]}]
+                elif path.path == "/api/train_schedules/57/" and self.command == "PUT":
+                    state["gap"] = payload["start_time"] // 1000
+                    status, response = 204, None
+                elif path.path == "/api/timetable/":
+                    status, response = 201, {"timetable_id": 90}
+                elif path.path == "/api/timetable/90/train_schedule_sets":
+                    state["linked"] = payload == {"train_schedule_set_ids": [34]}
+                    status, response = 204, None
+                elif path.path == "/api/timetable/90/train_schedules":
+                    ids = [56, 57] if include_second else [56]
+                    status, response = 200, {"results": [{"id": key} for key in ids if state["linked"]]}
+                elif path.path == "/api/timetable/90/conflicts":
+                    status = 200
+                    response = [{
+                        "train_ids": [{"type": "base", "train_schedule_id": key, "index": 0} for key in (56, 57)],
+                        "work_schedule_ids": [], "conflict_type": "Spacing", "start_time": 2000, "duration": 3500,
+                        "requirements": [{"zone": "zone.[D1:INCREASING, D2:DECREASING]",
+                                          "start_time": 2000, "duration": 3500}],
+                    }] if state["gap"] in blocked_gaps else []
                 else:
+                    train_id = "/api/train_schedules/57/" if path.path.startswith("/api/train_schedules/57/") else "/api/train_schedules/56/"
                     status, response = {
                         "/api/infra/railjson": (201, {"infra": 12}),
-                        "/api/train_schedule_sets/": (201, {"id": 34}),
-                        "/api/train_schedule_sets/34/train_schedules": (201, [{"id": 56}]),
-                        "/api/train_schedules/56/path": (200, {"status": "success", "path": {"track_section_ranges": [{
+                        "/api/train_schedule_sets/": (201, {"id": 34, "timetable_id": 91}),
+                        train_id + "path": (200, {"status": "success", "path": {"track_section_ranges": [{
                             "track_section": expected[0] if not mismatch else "T2_1",
                             "begin": expected[1], "end": expected[2], "direction": expected[3],
                         }]}}),
-                        "/api/train_schedules/56/simulation": (200, {"status": "success", "final_output": {
+                        train_id + "simulation": (200, {"status": "success", "final_output": {
                             "times": [0, 5000, 10000], "positions": [0, 45000, 100000], "speeds": [0, 20, 0],
+                            "spacing_requirements": [{"zone": "zone", "begin_time": 0, "end_time": 10000}] if occupancy else [],
                         }}),
                     }.get(path.path, (404, {}))
                 self.send_response(status)
@@ -122,7 +156,7 @@ class OsrdContractTests(unittest.TestCase):
                 if response is not None:
                     self.wfile.write(json.dumps(response).encode())
 
-            do_POST = do_GET = do_DELETE = serve
+            do_POST = do_GET = do_DELETE = do_PUT = serve
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.addCleanup(server.server_close)
@@ -151,3 +185,54 @@ class OsrdContractTests(unittest.TestCase):
     def test_rejects_nonlocal_endpoint(self):
         with self.assertRaises(ValueError):
             OsrdClient("https://demo.osrd.fr/api")
+
+    def test_two_trains_find_first_grid_gap_without_assuming_monotonic_conflicts(self):
+        client, calls = self.start_api()
+        study = Study({"version": "3.5.3"}, {}, [self.expected])
+        result, notes = client.run_pair(study, study, GapSearch(20, 10, 30))
+        self.assertEqual(notes, [])
+        self.assertEqual(result["first_free_s"], 10)
+        self.assertEqual(result["tested_grid_points"], 2)
+        self.assertEqual(result["evaluated_gaps"], 3)
+        conflict, = result["requested_conflicts"]
+        self.assertEqual((conflict["start_ms"], conflict["end_ms"]), (2000, 5500))
+        self.assertEqual([call[3]["start_time"] for call in calls if call[0] == "PUT"], [0, 10_000])
+        self.assertEqual({call[1] for call in calls if call[1].endswith("/simulation")},
+                         {"/api/train_schedules/56/simulation", "/api/train_schedules/57/simulation"})
+        self.assertEqual(calls[-3][:2], ("DELETE", "/api/timetable/90/"))
+
+    def test_distinguishes_zero_from_no_free_gap_and_reuses_requested_check(self):
+        client, _ = self.start_api(blocked_gaps=(10,))
+        study = Study({}, {}, [self.expected])
+        result, _ = client.run_pair(study, study, GapSearch(0, 5, 10))
+        self.assertEqual(result["first_free_s"], 0)
+        self.assertEqual(result["evaluated_gaps"], 1)
+        client, _ = self.start_api(blocked_gaps=(0, 5, 10))
+        result, _ = client.run_pair(study, study, GapSearch(5, 5, 10))
+        self.assertIsNone(result["first_free_s"])
+        self.assertEqual(result["evaluated_gaps"], 3)
+
+    def test_missing_train_requirements_cannot_be_reported_as_no_conflict(self):
+        client, calls = self.start_api(occupancy=False)
+        study = Study({}, {}, [self.expected])
+        with self.assertRaisesRegex(ValueError, "점유 요구"):
+            client.run_pair(study, study, GapSearch(10, 5, 20))
+        self.assertFalse(any(call[1].endswith("/conflicts") for call in calls))
+        self.assertEqual([call[0] for call in calls[-2:]], ["DELETE", "DELETE"])
+
+    def test_unlinked_train_cannot_be_reported_as_no_conflict(self):
+        client, calls = self.start_api(include_second=False)
+        study = Study({}, {}, [self.expected])
+        with self.assertRaisesRegex(ValueError, "포함되지 않았습니다"):
+            client.run_pair(study, study, GapSearch(10, 5, 20))
+        self.assertFalse(any(call[1].endswith("/conflicts") for call in calls))
+        self.assertEqual([call[0] for call in calls[-3:]], ["DELETE", "DELETE", "DELETE"])
+
+    def test_cancel_cleans_up_resources(self):
+        client, calls = self.start_api()
+        study = Study({}, {}, [self.expected])
+        checks = []
+        with self.assertRaises(StudyCancelled):
+            client.run_pair(study, study, GapSearch(20, 10, 30),
+                            cancelled=lambda: bool(checks), progress=lambda *args: checks.append(args))
+        self.assertEqual([call[0] for call in calls[-2:]], ["DELETE", "DELETE"])

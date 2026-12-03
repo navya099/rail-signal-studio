@@ -1,4 +1,4 @@
-"""Local OSRD v1.3.5 adapter for concept-level single-train studies."""
+"""Local OSRD v1.3.5 adapter for running times and timetable conflicts."""
 
 from collections import defaultdict
 from dataclasses import dataclass
@@ -30,6 +30,24 @@ class Study:
     railjson: dict
     schedule: dict
     expected_path: list
+
+
+@dataclass(frozen=True)
+class GapSearch:
+    requested_s: int
+    step_s: int
+    maximum_s: int
+
+    def __post_init__(self):
+        if (any(type(value) is not int for value in (self.requested_s, self.step_s, self.maximum_s))
+                or min(self.requested_s, self.maximum_s) < 0 or self.step_s <= 0):
+            raise ValueError("출발 간격과 탐색 상한은 0 이상의 정수 초, 탐색 단위는 양의 정수 초여야 합니다.")
+        if max(self.requested_s, self.maximum_s) > (2**63 - 1) // 1000:
+            raise ValueError("출발 간격이 OSRD의 시간 범위를 벗어납니다.")
+
+
+class StudyCancelled(ValueError):
+    pass
 
 
 def build_study(alignments, connections, layout, route, name, stock, speed_kmh):
@@ -231,44 +249,110 @@ class OsrdClient:
             raise ValueError("OSRD 응답을 읽을 수 없습니다. API 주소와 버전을 확인해 주세요.") from error
 
     def run(self, study):
-        infra_id = set_id = None
+        def simulate(schedules, _timetable, query):
+            train, = schedules
+            return self._simulate(study, object_id(train["id"]), query)
+
+        return self._run_timetable(study.railjson, [study.schedule], simulate)
+
+    def run_pair(self, first, second, search, *, cancelled=lambda: False, progress=lambda *_: None):
+        if first.railjson != second.railjson:
+            raise ValueError("두 열차는 같은 신호 대안과 개념 제한속도를 사용해야 합니다.")
+        schedules = [
+            {**first.schedule, "train_name": "Rail Signal Studio A", "start_time": 0},
+            {**second.schedule, "train_name": "Rail Signal Studio B", "start_time": search.requested_s * 1000},
+        ]
+
+        def check_cancelled():
+            if cancelled():
+                raise StudyCancelled("두 열차 경합 검토를 취소했습니다.")
+
+        def review(trains, timetable_id, query):
+            by_name = {row["train_name"]: object_id(row["id"]) for row in trains}
+            first_id, second_id = [by_name[row["train_name"]] for row in schedules]
+            if first_id == second_id:
+                raise ValueError("OSRD가 서로 다른 열차 일정 ID를 반환하지 않았습니다.")
+            train_ids = {first_id, second_id}
+            members = self.request("GET", f"/timetable/{timetable_id}/train_schedules")
+            if {object_id(train["id"]) for train in members["results"]} != train_ids:
+                raise ValueError("OSRD 시간표에 요청한 두 열차가 모두 포함되지 않았습니다.")
+            check_cancelled()
+            self._simulate(first, first_id, query, occupancy_required=True)
+            check_cancelled()
+            self._simulate(second, second_id, query, occupancy_required=True)
+            current_gap = search.requested_s
+            evaluated = 0
+
+            def conflicts_at(gap, stage):
+                nonlocal current_gap, evaluated
+                check_cancelled()
+                progress(stage, gap)
+                check_cancelled()
+                if gap != current_gap:
+                    moved = {**schedules[1], "start_time": gap * 1000}
+                    self.request("PUT", f"/train_schedules/{second_id}/", moved)
+                    current_gap = gap
+                    check_cancelled()
+                conflicts = self.request("GET", f"/timetable/{timetable_id}/conflicts?{query}")
+                check_cancelled()
+                evaluated += 1
+                return read_conflicts(conflicts, train_ids)
+
+            requested_conflicts = conflicts_at(search.requested_s, "입력 간격 검토")
+            first_free = None
+            tested = 0
+            for gap in range(0, search.maximum_s + 1, search.step_s):
+                check_cancelled()
+                conflicts = requested_conflicts if gap == search.requested_s else conflicts_at(gap, "출발 간격 탐색")
+                tested += 1
+                if not conflicts:
+                    first_free = gap
+                    break
+            return {
+                "requested_conflicts": requested_conflicts,
+                "first_free_s": first_free,
+                "tested_grid_points": tested,
+                "evaluated_gaps": evaluated,
+            }
+
+        check_cancelled()
+        return self._run_timetable(first.railjson, schedules, review, link_timetable=True)
+
+    def _run_timetable(self, railjson, schedules, operation, *, link_timetable=False):
+        infra_id = set_id = timetable_id = None
         temporary_name = "Rail Signal Studio " + uuid4().hex[:10]
         cleanup_notes = []
         try:
             query = urlencode({"name": temporary_name, "generate_data": "true"})
             import_path = f"/infra/railjson?{query}"
             try:
-                infra = self.request("POST", import_path, study.railjson)
+                infra = self.request("POST", import_path, railjson)
             except OsrdHttpError as error:
                 if error.status not in (401, 403) or self.gateway is None:
                     raise
                 login = self.request("POST", "/auth/provider/mock/login", {}, base=self.gateway)
                 if login.get("type") != "success":
                     raise ValueError("로컬 OSRD 게이트웨이의 개발용 로그인에 실패했습니다.")
-                infra = self.request("POST", import_path, study.railjson)
+                infra = self.request("POST", import_path, railjson)
             infra_id = object_id(infra["infra"])
-            set_id = object_id(self.request("POST", "/train_schedule_sets/", {
+            schedule_set = self.request("POST", "/train_schedule_sets/", {
                 "name": temporary_name, "description": "Temporary concept study",
                 "published": False, "timetable_type": "CALENDAR",
-            })["id"])
-            train, = self.request("POST", f"/train_schedule_sets/{set_id}/train_schedules", [study.schedule])
+            })
+            set_id = object_id(schedule_set["id"])
+            trains = self.request("POST", f"/train_schedule_sets/{set_id}/train_schedules", schedules)
+            if not isinstance(trains, list) or len(trains) != len(schedules):
+                raise ValueError("OSRD에서 요청한 열차 일정을 모두 생성하지 못했습니다.")
+            if link_timetable:
+                timetable = self.request("POST", "/timetable/", {
+                    "timetable_name": temporary_name, "timetable_type": "CALENDAR",
+                })
+                timetable_id = object_id(timetable["timetable_id"])
+                self.request("POST", f"/timetable/{timetable_id}/train_schedule_sets", {
+                    "train_schedule_set_ids": [set_id],
+                })
             query = urlencode({"infra_id": infra_id})
-            prefix = f"/train_schedules/{object_id(train['id'])}"
-            path = self.request("GET", f"{prefix}/path?{query}")
-            if path["status"] != "success":
-                details = path.get("error_type") or path.get("failed_status") or path["status"]
-                raise ValueError(f"OSRD 경로 계산 실패 · {details}")
-            actual = [(row["track_section"], row["begin"], row["end"], row["direction"])
-                      for row in path["path"]["track_section_ranges"]]
-            if actual != study.expected_path:
-                raise ValueError("OSRD가 계획 진로와 다른 경로를 선택했습니다.")
-            result = self.request("GET", f"{prefix}/simulation?{query}")
-            if result["status"] != "success":
-                detail = result.get("core_error") or result.get("pathfinding_failed")
-                raise ValueError(f"OSRD 운전시분 계산 실패 · {str(detail or result['status'])[:300]}")
-            samples = read_samples(result["final_output"])
-            if abs(samples[-1][1] - sum(end - start for _, start, end, _ in actual)) > 2:
-                raise ValueError("OSRD 운전 결과의 최종 거리가 선택한 진로와 일치하지 않습니다.")
+            result = operation(trains, timetable_id, query)
         except (KeyError, TypeError, IndexError, AttributeError) as error:
             failure = ValueError(f"OSRD {OSRD_VERSION} 응답 형식을 확인해 주세요.")
             failure.__cause__ = error
@@ -277,17 +361,61 @@ class OsrdClient:
         else:
             failure = None
         finally:
-            for path, key in (("/train_schedule_sets/", set_id), ("/infra/", infra_id)):
+            for path, key, suffix in (("/timetable/", timetable_id, "/"),
+                                      ("/train_schedule_sets/", set_id, ""), ("/infra/", infra_id, "/")):
                 if key is not None:
                     try:
-                        self.request("DELETE", path + str(key) + ("/" if path == "/infra/" else ""), timeout=5)
+                        self.request("DELETE", path + str(key) + suffix, timeout=5)
                     except ValueError:
                         cleanup_notes.append(f"{path}{key}")
         if failure is not None:
             if cleanup_notes:
                 raise ValueError(f"{failure} · OSRD 임시 항목 정리 실패 {', '.join(cleanup_notes)}") from failure
             raise failure
-        return samples, cleanup_notes
+        return result, cleanup_notes
+
+    def _simulate(self, study, train_id, query, *, occupancy_required=False):
+        prefix = f"/train_schedules/{train_id}"
+        path = self.request("GET", f"{prefix}/path?{query}")
+        if path["status"] != "success":
+            details = path.get("error_type") or path.get("failed_status") or path["status"]
+            raise ValueError(f"OSRD 경로 계산 실패 · {details}")
+        actual = [(row["track_section"], row["begin"], row["end"], row["direction"])
+                  for row in path["path"]["track_section_ranges"]]
+        if actual != study.expected_path:
+            raise ValueError("OSRD가 계획 진로와 다른 경로를 선택했습니다.")
+        result = self.request("GET", f"{prefix}/simulation?{query}")
+        if result["status"] != "success":
+            detail = result.get("core_error") or result.get("pathfinding_failed")
+            raise ValueError(f"OSRD 운전시분 계산 실패 · {str(detail or result['status'])[:300]}")
+        output = result["final_output"]
+        samples = read_samples(output)
+        if abs(samples[-1][1] - sum(end - start for _, start, end, _ in actual)) > 2:
+            raise ValueError("OSRD 운전 결과의 최종 거리가 선택한 진로와 일치하지 않습니다.")
+        if occupancy_required and not output.get("spacing_requirements"):
+            raise ValueError("OSRD가 열차의 점유 요구를 반환하지 않아 경합을 확인할 수 없습니다.")
+        return samples
+
+
+def read_conflicts(response, train_ids):
+    if not isinstance(response, list):
+        raise ValueError("OSRD에서 경합 목록을 받지 못했습니다.")
+    conflicts = []
+    for row in response:
+        involved = {object_id(item["train_schedule_id"]) for item in row["train_ids"]}
+        kind, start, duration = row["conflict_type"], row["start_time"], row["duration"]
+        if (involved != train_ids or kind not in {"Spacing", "Routing"} or row["work_schedule_ids"]
+                or type(start) is not int or type(duration) is not int or duration < 0):
+            raise ValueError("OSRD 경합 결과가 요청한 두 열차의 시간표와 일치하지 않습니다.")
+        requirements = []
+        for requirement in row["requirements"]:
+            zone, zone_start, zone_duration = (requirement[key] for key in ("zone", "start_time", "duration"))
+            if (not isinstance(zone, str) or type(zone_start) is not int
+                    or type(zone_duration) is not int or zone_duration < 0):
+                raise ValueError("OSRD 경합의 점유구간 정보가 유효하지 않습니다.")
+            requirements.append({"zone": zone, "start_ms": zone_start, "end_ms": zone_start + zone_duration})
+        conflicts.append({"type": kind, "start_ms": start, "end_ms": start + duration, "requirements": requirements})
+    return sorted(conflicts, key=lambda row: (row["start_ms"], row["end_ms"], row["type"]))
 
 
 def read_samples(output):

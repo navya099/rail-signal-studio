@@ -12,6 +12,7 @@ from .operations import Operations
 from .project import DATABASE, Project
 from .routes import find_conflicts, find_routes, switch_settings
 from .topology import build_layout
+from .traffic import TrafficStudies
 
 
 def boundary_label(row):
@@ -263,6 +264,8 @@ class Studio:
         )
         self.operations = Operations(self)
         self.tray.add(self.operations, text="운영 검토")
+        self.traffic = TrafficStudies(self)
+        self.tray.add(self.traffic, text="열차 경합")
         self.tray.bind("<<NotebookTabChanged>>", lambda _: self.refresh_selection())
         ttk.Label(root, textvariable=self.status, padding=(12, 7)).pack(fill="x")
         self.refresh_selection()
@@ -490,6 +493,7 @@ class Studio:
             self.route_table.selection_set(str(route_id))
             self.route_table.see(str(route_id))
         self.operations.refresh()
+        self.traffic.refresh()
 
     def add_route(self):
         alternative = self.selected(self.alternative, self.alternatives)

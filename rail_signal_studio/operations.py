@@ -95,40 +95,59 @@ class Operations(ttk.Frame):
         stock, speed, url = self.stock.get().strip(), self.speed.get(), self.url.get().strip()
         alignments, connections, layout = self.studio.alignments, self.studio.connections, self.studio.layout
         alternative_id = alternative["id"]
+        def calculate(_progress):
+            client = OsrdClient(url)
+            study = build_study(alignments, connections, layout, route, name, stock, speed)
+            inputs = {
+                "route_name": name, "route_id": route_id, "route_path": route.key,
+                "stock": stock, "speed_kmh": float(speed), "engine": OSRD_VERSION,
+                "railjson_sha256": sha256(json.dumps(study.railjson, sort_keys=True).encode()).hexdigest(),
+            }
+            samples, cleanup_notes = client.run(study)
+            return inputs, samples, cleanup_notes
+
+        self.note.set("로컬 OSRD에서 운전시분을 계산하고 있습니다.")
+        self.submit(calculate, lambda values: self.finish_run(alternative_id, *values), self.show_run_error)
+
+    def submit(self, calculate, complete, failed, progress=lambda *_: None):
         results = self.results
 
-        def calculate():
+        def work():
             try:
-                client = OsrdClient(url)
-                study = build_study(alignments, connections, layout, route, name, stock, speed)
-                inputs = {
-                    "route_name": name, "route_id": route_id, "route_path": route.key,
-                    "stock": stock, "speed_kmh": float(speed), "engine": OSRD_VERSION,
-                    "railjson_sha256": sha256(json.dumps(study.railjson, sort_keys=True).encode()).hexdigest(),
-                }
-                samples, cleanup_notes = client.run(study)
-                results.put((inputs, samples, cleanup_notes, None))
+                result = calculate(lambda *args: results.put(("progress", args)))
             except Exception as error:
-                results.put((None, None, [], error))
+                results.put(("failed", error))
+            else:
+                results.put(("complete", result))
 
-        self.worker = Thread(target=calculate, daemon=True)
+        self.worker = Thread(target=work, daemon=True)
         self.worker.start()
-        self.note.set("로컬 OSRD에서 운전시분을 계산하고 있습니다.")
         self.update_buttons()
-        self.after(100, self.finish, alternative_id)
+        self.studio.traffic.update_buttons()
+        self.after(100, self.collect, complete, failed, progress)
 
-    def finish(self, alternative_id):
+    def collect(self, complete, failed, progress):
         try:
-            inputs, samples, cleanup_notes, error = self.results.get_nowait()
+            event, data = self.results.get_nowait()
+            while event == "progress":
+                progress(*data)
+                event, data = self.results.get_nowait()
         except Empty:
-            self.after(100, self.finish, alternative_id)
+            self.after(100, self.collect, complete, failed, progress)
             return
         self.worker = None
         self.update_buttons()
-        if error is not None:
-            self.note.set("운전시분을 계산하지 못했습니다.")
-            self.studio.error(error)
-            return
+        self.studio.traffic.update_buttons()
+        if event == "failed":
+            failed(data)
+        else:
+            complete(data)
+
+    def show_run_error(self, error):
+        self.note.set("운전시분을 계산하지 못했습니다.")
+        self.studio.error(error)
+
+    def finish_run(self, alternative_id, inputs, samples, cleanup_notes):
         try:
             run_id = self.studio.project.add_simulation_run(alternative_id, inputs, samples)
         except sqlite3.Error as error:

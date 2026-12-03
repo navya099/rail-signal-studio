@@ -13,7 +13,7 @@ from .topology import build_layout, connection_positions
 
 
 APP_ID = 0x52535331
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 DATABASE = "project.sqlite"
 LOCATION_EPSILON = 0.000001
 MAX_CONNECTION_GAP_M = 1.0
@@ -94,6 +94,16 @@ CREATE TABLE simulation_run (
 )
 """
 
+TRAFFIC_SCHEMA = """
+CREATE TABLE traffic_run (
+    id INTEGER PRIMARY KEY,
+    alternative_id INTEGER NOT NULL REFERENCES alternative(id),
+    recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    inputs_json TEXT NOT NULL,
+    result_json TEXT NOT NULL
+)
+"""
+
 
 class Project:
     def __init__(self, directory: Path, *, create=False):
@@ -123,6 +133,8 @@ class Project:
                 self._migrate_v2()
             if version < 4:
                 self._migrate_v3()
+            if version < 5:
+                self._migrate_v4()
         except Exception:
             if self.db is not None:
                 self.db.close()
@@ -180,6 +192,14 @@ class Project:
                 return
             self.db.execute(SIMULATION_SCHEMA)
             self.db.execute("PRAGMA user_version = 4")
+
+    def _migrate_v4(self):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if self.db.execute("PRAGMA user_version").fetchone()[0] >= 5:
+                return
+            self.db.execute(TRAFFIC_SCHEMA)
+            self.db.execute("PRAGMA user_version = 5")
 
     def import_landxml(self, path: Path):
         raw = path.read_bytes()
@@ -286,6 +306,19 @@ class Project:
     def simulation_runs(self, alternative_id):
         return self.db.execute(
             "SELECT * FROM simulation_run WHERE alternative_id = ? ORDER BY id DESC", (alternative_id,)
+        ).fetchall()
+
+    def add_traffic_run(self, alternative_id, inputs, result):
+        with self.db:
+            cursor = self.db.execute(
+                "INSERT INTO traffic_run(alternative_id, inputs_json, result_json) VALUES (?, ?, ?)",
+                (alternative_id, json.dumps(inputs, allow_nan=False), json.dumps(result, allow_nan=False)),
+            )
+            return cursor.lastrowid
+
+    def traffic_runs(self, alternative_id):
+        return self.db.execute(
+            "SELECT * FROM traffic_run WHERE alternative_id = ? ORDER BY id DESC", (alternative_id,)
         ).fetchall()
 
     def add_route(self, alternative_id, name, start_id, end_id, path_key):
