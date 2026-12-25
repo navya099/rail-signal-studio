@@ -8,6 +8,7 @@ import tkinter as tk
 from tkinter import simpledialog, ttk
 
 from .osrd import DEFAULT_URL, OSRD_VERSION, GapSearch, OsrdClient, StudyCancelled, build_study
+from .traffic_comparison import TrafficComparison, comparable_runs
 
 
 class TrafficDialog(simpledialog.Dialog):
@@ -77,6 +78,8 @@ class TrafficStudies(ttk.Frame):
         self.cancel_button.pack(side="left", padx=6)
         self.detail_button = ttk.Button(controls, text="경합 상세", command=self.show_details)
         self.detail_button.pack(side="left")
+        self.compare_button = ttk.Button(controls, text="대안 비교", command=self.show_comparison)
+        self.compare_button.pack(side="left", padx=6)
         ttk.Label(self, textvariable=self.note, wraplength=760).pack(side="bottom", anchor="w")
         self.table = studio.result_table(self, (
             ("앞 열차 진로", 125), ("뒤 열차 진로", 125), ("입력 간격", 95),
@@ -117,6 +120,7 @@ class TrafficStudies(ttk.Frame):
             state="normal" if self.cancel_event is not None and not self.cancel_event.is_set() else "disabled"
         )
         self.detail_button.configure(state="normal" if self.table.selection() else "disabled")
+        self.compare_button.configure(state="normal" if self.table.selection() else "disabled")
 
     def run(self):
         operations = self.studio.operations
@@ -218,3 +222,17 @@ class TrafficStudies(ttk.Frame):
             zones = ", ".join(dict.fromkeys(item["zone"] for item in conflict["requirements"]))
             table.insert("", "end", values=(kind, f"{conflict['start_ms'] / 1000:.3f}",
                                            f"{conflict['end_ms'] / 1000:.3f}", zones))
+
+    def show_comparison(self):
+        selection = self.table.selection()
+        alternative = self.studio.operations.current_alternative()
+        if not selection or not alternative:
+            return
+        run_id = selection[0]
+        inputs, result = self.rows[run_id]
+        rows = self.studio.project.other_traffic_runs(alternative["id"])
+        matches = comparable_runs(inputs, rows)
+        if not matches:
+            self.note.set("같은 선로망의 다른 신호 대안에서 동일한 진로·차량·탐색 조건으로 검토한 결과를 저장해 주세요.")
+            return
+        TrafficComparison(self, alternative["name"], run_id, inputs, result, matches)

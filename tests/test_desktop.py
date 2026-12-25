@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from rail_signal_studio.app import ConnectionDialog, RouteDialog, Studio
 from rail_signal_studio.traffic import TrafficDialog
+from rail_signal_studio.traffic_comparison import TrafficComparison
 
 
 SAMPLE = Path(__file__).resolve().parents[1] / "examples" / "sample-line.xml"
@@ -163,3 +164,14 @@ class DesktopTests(unittest.TestCase):
             traffic.detail_button.invoke()
             studio.root.update()
             self.assertTrue(any(isinstance(widget, tk.Toplevel) for widget in traffic.winfo_children()))
+
+            revision = studio.selected(studio.revision, studio.revisions)
+            inputs, _ = traffic.rows[row]
+            peer = studio.project.add_alternative(revision["id"], "폐색안 비교")
+            studio.project.add_traffic_run(peer, inputs, {**result, "first_free_s": 30, "requested_conflicts": []})
+            traffic.compare_button.invoke()
+            studio.root.update()
+            comparison, = [widget for widget in traffic.winfo_children() if isinstance(widget, TrafficComparison)]
+            measures = [comparison.table.item(item, "values") for item in comparison.table.get_children()]
+            self.assertEqual(measures[0], ("입력 간격의 경합", "1건", "0건", "-1건"))
+            self.assertEqual(measures[1], ("첫 무경합 간격", "40초", "30초", "-10초"))

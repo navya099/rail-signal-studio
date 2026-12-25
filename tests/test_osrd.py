@@ -10,6 +10,7 @@ from rail_signal_studio.osrd import GapSearch, OsrdClient, Study, StudyCancelled
 from rail_signal_studio.project import Project
 from rail_signal_studio.routes import find_routes
 from rail_signal_studio.topology import build_layout
+from rail_signal_studio.traffic_comparison import comparable_runs, comparison_rows
 
 
 SAMPLE = Path(__file__).resolve().parents[1] / "examples" / "sample-line.xml"
@@ -83,6 +84,34 @@ class StudyTests(unittest.TestCase):
     def test_rejects_invalid_report(self):
         with self.assertRaises(ValueError):
             read_samples({"times": [0, 6, 5], "positions": [0, 100, 150], "speeds": [0, 10, 0]})
+
+    def test_compares_same_revision_and_ordered_physical_paths_only(self):
+        with TemporaryDirectory() as path:
+            project = Project(Path(path), create=True)
+            try:
+                original = project.import_landxml(SAMPLE)
+                main, siding = [row["id"] for row in project.alignments(original)]
+                revision = project.add_connection(original, main, 1100, siding, "start", -1)
+                baseline = project.alternatives(revision)[0]["id"]
+                peer = project.add_alternative(revision, "폐색안 B")
+                another_revision = project.alternatives(original)[0]["id"]
+                main = project.alignments(revision)[0]["id"]
+                inputs = {"engine": "v1.3.5", "stock": "DMU", "speed_kmh": 80, "requested_s": 30,
+                          "step_s": 10, "maximum_s": 60, "route_paths": [[[main, 20, 90]], [[main, 90, 20]]]}
+                base_result = {"first_free_s": 40, "requested_conflicts": [{}]}
+                peer_result = {"first_free_s": 0, "requested_conflicts": []}
+                project.add_traffic_run(another_revision, inputs, peer_result)
+                project.add_traffic_run(baseline, inputs, base_result)
+                peer_id = project.add_traffic_run(peer, {**inputs, "route_names": ["B1", "B2"]}, peer_result)
+                project.add_traffic_run(peer, {**inputs, "route_paths": inputs["route_paths"][::-1]}, peer_result)
+                project.add_traffic_run(peer, {**inputs, "step_s": 5}, peer_result)
+                (row, _, result), = comparable_runs(inputs, project.other_traffic_runs(baseline))
+                self.assertEqual(row["id"], peer_id)
+                self.assertEqual(comparison_rows(base_result, result)[1], ("첫 무경합 간격", "40초", "0초", "-40초"))
+                unavailable = {**result, "first_free_s": None}
+                self.assertEqual(comparison_rows(base_result, unavailable)[1][-2:], ("상한 내 없음", "—"))
+            finally:
+                project.close()
 
 
 class OsrdContractTests(unittest.TestCase):

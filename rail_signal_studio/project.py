@@ -321,6 +321,17 @@ class Project:
             "SELECT * FROM traffic_run WHERE alternative_id = ? ORDER BY id DESC", (alternative_id,)
         ).fetchall()
 
+    def other_traffic_runs(self, alternative_id):
+        return self.db.execute(
+            """SELECT r.*, candidate.name AS alternative_name
+               FROM traffic_run AS r
+               JOIN alternative AS candidate ON candidate.id = r.alternative_id
+               JOIN alternative AS baseline ON baseline.revision_id = candidate.revision_id
+               WHERE baseline.id = ? AND candidate.id <> baseline.id
+               ORDER BY candidate.name, r.id DESC""",
+            (alternative_id,),
+        ).fetchall()
+
     def add_route(self, alternative_id, name, start_id, end_id, path_key):
         name = name.strip()
         if not name:
