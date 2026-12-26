@@ -13,7 +13,8 @@ from .topology import build_layout, connection_positions
 
 
 APP_ID = 0x52535331
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
+EQUIPMENT_TYPES = ("신호기", "기구함", "발리스", "임피던스본드")
 DATABASE = "project.sqlite"
 LOCATION_EPSILON = 0.000001
 MAX_CONNECTION_GAP_M = 1.0
@@ -135,6 +136,8 @@ class Project:
                 self._migrate_v3()
             if version < 5:
                 self._migrate_v4()
+            if version < 6:
+                self._migrate_v5()
         except Exception:
             if self.db is not None:
                 self.db.close()
@@ -381,6 +384,13 @@ class Project:
             alignment_ids[row["id"]] = cursor.lastrowid
         for row in self.alternatives(revision_id):
             new_alternative = self._add_alternative(new_revision, row["name"])
+            for item in self.equipment(row["id"]):
+                self.db.execute(
+                    """INSERT INTO equipment(revision_id, alternative_id, alignment_id, offset_m, kind, label)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (new_revision, new_alternative, alignment_ids[item["alignment_id"]],
+                     item["offset_m"], item["kind"], item["label"]),
+                )
             boundary_ids = {}
             for boundary in self.boundaries(row["id"]):
                 cursor = self.db.execute(
@@ -444,23 +454,75 @@ class Project:
                 raise ValueError("현재 선로망 리비전의 분기기를 선택해 주세요.")
             return self._fork_revision(revision_id, remaining)
 
-    def add_boundary(self, alternative_id, alignment_id, station_m):
-        station = number(station_m, "측점")
+    def _migrate_v5(self):
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            alignment = self.db.execute(
-                """SELECT a.revision_id, a.start_station_m, a.length_m
-                   FROM alignment a JOIN alternative s ON a.revision_id = s.revision_id
-                   WHERE a.id = ? AND s.id = ?""",
-                (alignment_id, alternative_id),
-            ).fetchone()
-            if alignment is None:
-                raise ValueError("현재 대안에 속한 선형을 선택해 주세요.")
-            start = alignment["start_station_m"]
-            end = start + alignment["length_m"]
-            if not start - 1e-8 <= station <= end + 1e-8:
-                raise ValueError(f"측점 {start:.3f}~{end:.3f} m 범위에서 입력해 주세요.")
-            offset = min(alignment["length_m"], max(0.0, station - start))
+            if self.db.execute("PRAGMA user_version").fetchone()[0] >= 6:
+                return
+            self.db.execute("""CREATE TABLE equipment (
+                id INTEGER PRIMARY KEY,
+                revision_id INTEGER NOT NULL,
+                alternative_id INTEGER NOT NULL,
+                alignment_id INTEGER NOT NULL,
+                offset_m REAL NOT NULL CHECK (offset_m >= 0),
+                kind TEXT NOT NULL,
+                label TEXT NOT NULL,
+                UNIQUE (alternative_id, label),
+                FOREIGN KEY (alternative_id, revision_id) REFERENCES alternative(id, revision_id),
+                FOREIGN KEY (alignment_id, revision_id) REFERENCES alignment(id, revision_id)
+            )""")
+            self.db.execute("PRAGMA user_version = 6")
+
+    def equipment(self, alternative_id):
+        return self.db.execute(
+            """SELECT e.*, a.name, a.start_station_m FROM equipment e
+               JOIN alignment a ON e.alignment_id = a.id
+               WHERE alternative_id = ? ORDER BY alignment_id, offset_m, e.id""",
+            (alternative_id,),
+        ).fetchall()
+
+    def add_equipment(self, alternative_id, alignment_id, station_m, kind, label):
+        label = label.strip()
+        if not label or kind not in EQUIPMENT_TYPES:
+            raise ValueError("설비 종류와 명칭을 확인해 주세요.")
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            alignment, offset = self._locate(alternative_id, alignment_id, station_m)
+            if self.db.execute("SELECT 1 FROM equipment WHERE alternative_id=? AND label=?",
+                               (alternative_id, label)).fetchone():
+                raise ValueError("현재 대안에 같은 명칭의 설비가 있습니다.")
+            return self.db.execute(
+                """INSERT INTO equipment(revision_id, alternative_id, alignment_id, offset_m, kind, label)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (alignment["revision_id"], alternative_id, alignment_id, offset, kind, label),
+            ).lastrowid
+
+    def remove_equipment(self, alternative_id, equipment_id):
+        with self.db:
+            self.db.execute("DELETE FROM equipment WHERE alternative_id=? AND id=?",
+                            (alternative_id, equipment_id))
+
+    def _locate(self, alternative_id, alignment_id, station_m):
+        station = number(station_m, "측점")
+        alignment = self.db.execute(
+            """SELECT a.revision_id, a.start_station_m, a.length_m
+               FROM alignment a JOIN alternative s ON a.revision_id = s.revision_id
+               WHERE a.id = ? AND s.id = ?""",
+            (alignment_id, alternative_id),
+        ).fetchone()
+        if alignment is None:
+            raise ValueError("현재 대안에 속한 선형을 선택해 주세요.")
+        start = alignment["start_station_m"]
+        end = start + alignment["length_m"]
+        if not start - 1e-8 <= station <= end + 1e-8:
+            raise ValueError(f"측점 {start:.3f}~{end:.3f} m 범위에서 입력해 주세요.")
+        offset = min(alignment["length_m"], max(0.0, station - start))
+        return alignment, offset
+
+    def add_boundary(self, alternative_id, alignment_id, station_m):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            alignment, offset = self._locate(alternative_id, alignment_id, station_m)
             lines = {row["id"]: row for row in self.db.execute(
                 "SELECT id, length_m FROM alignment WHERE revision_id = ?", (alignment["revision_id"],)
             )}

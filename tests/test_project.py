@@ -103,6 +103,12 @@ class ProjectTests(unittest.TestCase):
                 second = project.add_alternative(parent, "폐색안 B")
                 project.add_boundary(first, main, 1200)
                 project.add_boundary(second, siding, 1150)
+                project.add_equipment(first, main, 1200, "신호기", "S1")
+                project.add_equipment(first, main, 1200, "발리스", "B1")
+                for station, kind, label in [(1200, "기구함", " S1 "), (999, "기구함", "C1"),
+                                             ("nan", "발리스", "B2"), (1200, "기타", "X")]:
+                    with self.assertRaises(ValueError):
+                        project.add_equipment(first, main, station, kind, label)
                 with self.assertRaisesRegex(ValueError, "평면 이격"):
                     project.add_connection(parent, main, 1300, siding, "start", -1)
                 child = project.add_connection(parent, main, 1100, siding, "start", -1)
@@ -111,6 +117,12 @@ class ProjectTests(unittest.TestCase):
                 self.assertEqual(project.connections(parent), [])
                 new_main, _ = [row["id"] for row in project.alignments(child)]
                 new_first, new_second = project.alternatives(child)
+                signal, balise = project.equipment(new_first["id"])
+                self.assertEqual((signal["alignment_id"], signal["offset_m"]), (new_main, 200))
+                self.assertEqual(balise["label"], "B1")
+                self.assertFalse(project.equipment(new_second["id"]))
+                project.remove_equipment(new_first["id"], signal["id"])
+                self.assertEqual(len(project.equipment(first)), 2)
                 self.assertEqual(project.boundaries(new_first["id"])[0]["offset_m"], 200)
                 self.assertEqual(project.boundaries(new_second["id"])[0]["offset_m"], 150)
                 with self.assertRaisesRegex(ValueError, "접속점"):

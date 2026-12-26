@@ -9,7 +9,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from .landxml import point_at
 from .operations import Operations
-from .project import DATABASE, Project
+from .project import DATABASE, EQUIPMENT_TYPES, Project
 from .routes import find_conflicts, find_routes, switch_settings
 from .topology import build_layout
 from .traffic import TrafficStudies
@@ -145,6 +145,7 @@ class Studio:
         self.alignments = []
         self.geometry = {}
         self.boundaries = []
+        self.devices = []
         self.connections = []
         self.layout = build_layout([], [], [])
         self.routes = {}
@@ -266,6 +267,24 @@ class Studio:
         self.tray.add(self.operations, text="운영 검토")
         self.traffic = TrafficStudies(self)
         self.tray.add(self.traffic, text="열차 경합")
+        self.device_tab = ttk.Frame(self.tray, padding=6)
+        self.tray.add(self.device_tab, text="신호 설비")
+        controls = ttk.Frame(self.device_tab)
+        controls.pack(fill="x", pady=(0, 4))
+        self.kind = ttk.Combobox(controls, values=EQUIPMENT_TYPES, state="readonly", width=14)
+        self.kind.current(0)
+        self.kind.pack(side="left")
+        self.device_name = ttk.Entry(controls, width=16)
+        self.device_station = ttk.Entry(controls, width=12)
+        for label, entry in (("명칭", self.device_name), ("측점 (m)", self.device_station)):
+            ttk.Label(controls, text=label).pack(side="left", padx=6)
+            entry.pack(side="left")
+        self.place = ttk.Button(controls, text="선택 선형에 배치", command=self.place_device)
+        self.place.pack(side="left", padx=6)
+        self.delete_device = ttk.Button(controls, text="선택 설비 삭제", command=self.remove_device)
+        self.delete_device.pack(side="right")
+        self.device_table = self.result_table(self.device_tab, [
+            ("명칭", 150), ("종류", 130), ("선형", 180), ("측점 (m)", 120)])
         self.tray.bind("<<NotebookTabChanged>>", lambda _: self.refresh_selection())
         ttk.Label(root, textvariable=self.status, padding=(12, 7)).pack(fill="x")
         self.refresh_selection()
@@ -437,6 +456,7 @@ class Studio:
 
     def refresh_boundaries(self, selected_id=None):
         alternative = self.selected(self.alternative, self.alternatives)
+        self.refresh_devices()
         self.boundaries = self.project.boundaries(alternative["id"]) if alternative else []
         self.table.delete(*self.table.get_children())
         for row in self.boundaries:
@@ -554,6 +574,47 @@ class Studio:
             note += f"검지구간 {len(self.layout.sections)}개 · 방향별 폐색 후보 {len(self.layout.blocks)}개"
         self.layout_note.set(note)
 
+    def refresh_devices(self, selected_id=None):
+        alternative = self.selected(self.alternative, self.alternatives)
+        self.devices = self.project.equipment(alternative["id"]) if alternative else []
+        table = self.device_table
+        table.delete(*table.get_children())
+        for item in self.devices:
+            table.insert("", "end", iid=str(item["id"]), values=(
+                item["label"], item["kind"], item["name"],
+                f"{item['start_station_m'] + item['offset_m']:.3f}"))
+        if selected_id is not None:
+            table.selection_set(str(selected_id))
+            table.see(str(selected_id))
+
+    def place_device(self):
+        alternative = self.selected(self.alternative, self.alternatives)
+        line = self.selected(self.alignment, self.alignments)
+        if not alternative or not line:
+            return
+        try:
+            key = self.project.add_equipment(alternative["id"], line["id"], self.device_station.get(),
+                                             self.kind.get(), self.device_name.get())
+        except (ValueError, sqlite3.Error) as error:
+            self.error(error)
+            return
+        self.device_name.delete(0, "end")
+        self.refresh_devices(key)
+        self.refresh_selection()
+
+    def remove_device(self):
+        alternative = self.selected(self.alternative, self.alternatives)
+        selection = self.device_table.selection()
+        if not alternative or not selection:
+            return
+        try:
+            self.project.remove_equipment(alternative["id"], int(selection[0]))
+        except sqlite3.Error as error:
+            self.error(error)
+            return
+        self.refresh_devices()
+        self.refresh_selection()
+
     def add_boundary(self):
         alternative = self.selected(self.alternative, self.alternatives)
         alignment = self.selected(self.alignment, self.alignments)
@@ -584,7 +645,16 @@ class Studio:
         row = next((row for row in self.boundaries if str(row["id"]) in selection), None)
         alignment = self.selected(self.alignment, self.alignments)
         tab = self.tray.select()
-        if tab == str(self.section_tab) and self.section_table.selection():
+        device = self.device_table.selection()
+        self.place.configure(state="normal" if alignment else "disabled")
+        self.delete_device.configure(state="normal" if device else "disabled")
+        if tab == str(self.device_tab):
+            if device:
+                label, kind, name, station = self.device_table.item(device[0], "values")
+                self.inspection.set(f"{label} · {kind}\n{name}\n측점 {station} m")
+            else:
+                self.inspection.set("왼쪽에서 선형을 선택하고 아래에 설비를 입력하세요.")
+        elif tab == str(self.section_tab) and self.section_table.selection():
             section = self.layout.sections[int(self.section_table.selection()[0]) - 1]
             ranges = []
             for span in section.spans[:5]:
@@ -666,6 +736,26 @@ class Studio:
                                     fill="#b7451c" if selected else "#fff6ed", outline="#a53c16",
                                     tags=(f"boundary-{boundary['id']}",))
 
+        selected = self.device_table.selection() if self.tray.select() == str(self.device_tab) else ()
+        counts = {}
+        symbols = {"신호기": "●", "기구함": "■", "발리스": "▲", "임피던스본드": "◆"}
+        for item in self.devices:
+            pos = screen(*point_at(self.geometry[item["alignment_id"]], item["offset_m"]))
+            index = counts.get(pos, 0)
+            counts[pos] = index + 1
+            x, y = pos
+            # Fan out coincident symbols toward the interior of the canvas.
+            dx = 17 * index * (1 if x < width / 2 else -1)
+            dy = 18 if y < height / 2 else -18
+            tags = (f"device-{item['id']}",)
+            active = str(item["id"]) in selected
+            color = "#bb4400" if active else "#674391"
+            self.canvas.create_line(x, y + (6 if dy > 0 else -6), x + dx, y + dy, fill=color, tags=tags)
+            self.canvas.create_text(x + dx, y + dy, text=symbols[item["kind"]], fill=color, tags=tags)
+            if active:
+                self.canvas.create_text(x + dx, y + dy * 2, anchor="w" if x < width / 2 else "e",
+                                        text=item["label"], fill=color, tags=tags)
+
     def draw_layout_selection(self, screen):
         tab = self.tray.select()
         if tab == str(self.section_tab) and self.section_table.selection():
@@ -703,6 +793,12 @@ class Studio:
     def select_marker(self, _event):
         tags = self.canvas.gettags("current")
         for tag in tags:
+            if tag.startswith("device-"):
+                key = tag.removeprefix("device-")
+                self.tray.select(self.device_tab)
+                self.device_table.selection_set(key)
+                self.device_table.see(key)
+                break
             if tag.startswith("boundary-"):
                 row_id = tag.removeprefix("boundary-")
                 self.tray.select(0)
