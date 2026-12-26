@@ -72,6 +72,37 @@ class ProjectTests(unittest.TestCase):
             finally:
                 project.close()
 
+    def test_profile_replacement_and_fork(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = Project(Path(folder), create=True)
+            try:
+                rev = project.import_landxml(SAMPLE)
+                main, siding = [r["id"] for r in project.alignments(rev)]
+                alt = project.alternatives(rev)[0]["id"]
+                other = project.add_alternative(rev, "B")
+                project.add_boundary(alt, main, 1200)
+                manual = project.add_equipment(alt, main, 1200, "신호기", "AUTO-B-001")
+                preview = project.preview_placement(alt, "ATP")
+                self.assertEqual([p.label for p in preview[-1]], ["AUTO-B-001-1"])
+                project.add_boundary(alt, main, 1300)
+                with self.assertRaises(ValueError):
+                    project.apply_placement(alt, "ATP", preview)
+                for profile, count in [("ATS", 1), ("ATC", 2), ("ATP", 3), ("KTCS-2", 2),
+                                       ("KTCS-1", 3), ("KTCS-1", 3)]:
+                    preview = project.preview_placement(alt, profile)
+                    project.apply_placement(alt, profile, preview)
+                    items = project.equipment(alt)
+                    self.assertEqual(len(items), count + 1)
+                    self.assertEqual([i["id"] for i in items if not i["automatic"]], [manual])
+                self.assertFalse(project.equipment(other))
+                child = project.add_connection(rev, main, 1100, siding, "start", -1)
+                copied, empty = project.alternatives(child)
+                self.assertEqual(copied["profile"], "KTCS-1")
+                self.assertIsNone(empty["profile"])
+                self.assertEqual(sum(i["automatic"] for i in project.equipment(copied["id"])), 3)
+            finally:
+                project.close()
+
     def test_migrates_a_populated_v1_project(self):
         with tempfile.TemporaryDirectory() as folder:
             directory = Path(folder)

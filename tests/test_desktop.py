@@ -5,7 +5,7 @@ import tkinter as tk
 import unittest
 from unittest.mock import patch
 
-from rail_signal_studio.app import ConnectionDialog, RouteDialog, Studio
+from rail_signal_studio.app import ConnectionDialog, PlacementDialog, RouteDialog, Studio
 from rail_signal_studio.traffic import TrafficDialog
 from rail_signal_studio.traffic_comparison import TrafficComparison
 
@@ -24,6 +24,30 @@ class DesktopTests(unittest.TestCase):
         studio = Studio(root)
         self.addCleanup(studio.close)
         return studio
+
+    def test_automatic_equipment_preview(self):
+        with tempfile.TemporaryDirectory() as folder:
+            studio = self.start_studio()
+            with patch("rail_signal_studio.app.filedialog.askdirectory", return_value=folder):
+                studio.open_project(create=True)
+            with patch("rail_signal_studio.app.filedialog.askopenfilename", return_value=str(SAMPLE)):
+                studio.import_landxml()
+            studio.station.insert(0, "1200")
+            studio.add_boundary()
+            studio.tray.select(studio.device_tab)
+            studio.root.update()
+
+            def choose(dialog, *args):
+                dialog.profile.set("ATP")
+                dialog.update_preview()
+                self.assertEqual(len(dialog.table.get_children()), 2)
+                dialog.ok()
+
+            with patch.object(PlacementDialog, "wait_window", choose):
+                studio.auto_place.invoke()
+            studio.root.update()
+            self.assertEqual(len(studio.device_table.get_children()), 2)
+            self.assertIn("ATP", studio.auto_place["text"])
 
     def test_import_edit_switch_and_reopen(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -9,6 +9,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from .landxml import point_at
 from .operations import Operations
+from .placement import PROFILES
 from .project import DATABASE, EQUIPMENT_TYPES, Project
 from .routes import find_conflicts, find_routes, switch_settings
 from .topology import build_layout
@@ -134,6 +135,69 @@ class RouteDialog(simpledialog.Dialog):
 
     def apply(self):
         self.result = self.name.get(), *self.endpoints(), self.options[self.candidate.current()].key
+
+
+class PlacementDialog(simpledialog.Dialog):
+    def __init__(self, parent, project, alternative):
+        self.project = project
+        self.alt = alternative
+        super().__init__(parent, "폐색 경계 자동배치")
+
+    def body(self, frame):
+        ttk.Label(frame, text=f"{self.alt['name']} · 전체 선형 · 개념설계용 예시").pack(anchor="w")
+        self.profile = ttk.Combobox(frame, values=list(PROFILES), state="readonly")
+        self.profile.set(self.alt["profile"] or "ATS")
+        self.profile.pack(anchor="w", pady=5)
+        self.profile.bind("<<ComboboxSelected>>", self.update_preview)
+        self.summary = ttk.Label(frame)
+        self.summary.pack(anchor="w")
+        box = ttk.Frame(frame)
+        box.pack(fill="both", expand=True, pady=6)
+        self.table = ttk.Treeview(box, columns=("명칭", "종류", "선형", "측점 (m)"), show="headings")
+        for key in self.table["columns"]:
+            self.table.heading(key, text=key)
+            self.table.column(key, width=140)
+        scroll = ttk.Scrollbar(box, command=self.table.yview)
+        self.table.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.table.pack(fill="both", expand=True)
+        ttk.Label(frame, text="적용 시 기존 자동 설비를 위 목록으로 교체합니다. 수동 설비는 유지됩니다.").pack()
+        self.update_preview()
+        return self.profile
+
+    def buttonbox(self):
+        box = ttk.Frame(self)
+        box.pack(pady=8)
+        ttk.Button(box, text="프로파일 저장 및 적용", command=self.ok).pack(side="left")
+        ttk.Button(box, text="취소", command=self.cancel).pack(side="left", padx=6)
+        self.bind("<Escape>", self.cancel)
+
+    def update_preview(self, event=None):
+        profile = self.profile.get()
+        self.table.delete(*self.table.get_children())
+        self.preview = None
+        try:
+            self.preview = self.project.preview_placement(self.alt["id"], profile)
+        except (ValueError, sqlite3.Error) as error:
+            self.summary.configure(text=str(error))
+            return
+        _, _, old, planned = self.preview
+        kinds = " + ".join(PROFILES[profile])
+        self.summary.configure(text=f"경계별 {kinds}  ·  기존 자동 {len(old)}개 → 적용 후 {len(planned)}개")
+        for item in planned:
+            self.table.insert("", "end", values=(item.label, item.kind, item.name, f"{item.station:.3f}"))
+
+    def validate(self):
+        if self.preview is None:
+            return False
+        try:
+            self.project.apply_placement(self.alt["id"], self.profile.get(), self.preview)
+        except (ValueError, sqlite3.Error) as error:
+            messagebox.showerror("자동배치", str(error), parent=self)
+            self.update_preview()
+            return False
+        self.result = True
+        return True
 
 
 class Studio:
@@ -283,8 +347,10 @@ class Studio:
         self.place.pack(side="left", padx=6)
         self.delete_device = ttk.Button(controls, text="선택 설비 삭제", command=self.remove_device)
         self.delete_device.pack(side="right")
+        self.auto_place = ttk.Button(controls, text="자동배치", command=self.auto_devices)
+        self.auto_place.pack(side="right", padx=4)
         self.device_table = self.result_table(self.device_tab, [
-            ("명칭", 150), ("종류", 130), ("선형", 180), ("측점 (m)", 120)])
+            ("명칭", 150), ("종류", 130), ("선형", 180), ("측점 (m)", 120), ("배치", 80)])
         self.tray.bind("<<NotebookTabChanged>>", lambda _: self.refresh_selection())
         ttk.Label(root, textvariable=self.status, padding=(12, 7)).pack(fill="x")
         self.refresh_selection()
@@ -574,15 +640,23 @@ class Studio:
             note += f"검지구간 {len(self.layout.sections)}개 · 방향별 폐색 후보 {len(self.layout.blocks)}개"
         self.layout_note.set(note)
 
+    def auto_devices(self):
+        alt = self.selected(self.alternative, self.alternatives)
+        if alt and PlacementDialog(self.root, self.project, alt).result:
+            self.refresh_alternatives(alt["id"])
+            self.status.set("프로파일과 자동 설비를 저장했습니다. 경계 변경 후에는 자동배치를 다시 적용하세요.")
+
     def refresh_devices(self, selected_id=None):
         alternative = self.selected(self.alternative, self.alternatives)
+        profile = alternative["profile"] if alternative else None
+        self.auto_place.configure(text=f"{profile or '미지정'} · 자동배치")
         self.devices = self.project.equipment(alternative["id"]) if alternative else []
         table = self.device_table
         table.delete(*table.get_children())
         for item in self.devices:
             table.insert("", "end", iid=str(item["id"]), values=(
                 item["label"], item["kind"], item["name"],
-                f"{item['start_station_m'] + item['offset_m']:.3f}"))
+                f"{item['start_station_m'] + item['offset_m']:.3f}", "자동" if item["automatic"] else "수동"))
         if selected_id is not None:
             table.selection_set(str(selected_id))
             table.see(str(selected_id))
@@ -626,7 +700,7 @@ class Studio:
             self.error(error)
             return
         self.station.delete(0, "end")
-        self.refresh_boundaries(boundary_id)
+        self.after_boundary_edit(alternative, boundary_id)
 
     def remove_boundary(self):
         alternative = self.selected(self.alternative, self.alternatives)
@@ -638,7 +712,12 @@ class Studio:
         except (ValueError, sqlite3.Error) as error:
             self.error(error)
             return
-        self.refresh_boundaries()
+        self.after_boundary_edit(alternative)
+
+    def after_boundary_edit(self, alternative, selected_id=None):
+        self.refresh_boundaries(selected_id)
+        if alternative["profile"]:
+            self.status.set("검지 경계가 변경되었습니다. 신호 설비 탭에서 자동배치를 다시 적용하세요.")
 
     def refresh_selection(self):
         selection = self.table.selection()
@@ -646,12 +725,13 @@ class Studio:
         alignment = self.selected(self.alignment, self.alignments)
         tab = self.tray.select()
         device = self.device_table.selection()
+        self.auto_place.configure(state="normal" if self.alternatives else "disabled")
         self.place.configure(state="normal" if alignment else "disabled")
         self.delete_device.configure(state="normal" if device else "disabled")
         if tab == str(self.device_tab):
             if device:
-                label, kind, name, station = self.device_table.item(device[0], "values")
-                self.inspection.set(f"{label} · {kind}\n{name}\n측점 {station} m")
+                label, kind, name, station, source = self.device_table.item(device[0], "values")
+                self.inspection.set(f"{label} · {kind} ({source})\n{name}\n측점 {station} m")
             else:
                 self.inspection.set("왼쪽에서 선형을 선택하고 아래에 설비를 입력하세요.")
         elif tab == str(self.section_tab) and self.section_table.selection():

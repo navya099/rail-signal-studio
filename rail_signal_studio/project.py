@@ -8,12 +8,13 @@ import sqlite3
 from tempfile import NamedTemporaryFile
 
 from .landxml import number, point_at, read_landxml
+from .placement import PROFILES, propose
 from .routes import find_routes
 from .topology import build_layout, connection_positions
 
 
 APP_ID = 0x52535331
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 EQUIPMENT_TYPES = ("신호기", "기구함", "발리스", "임피던스본드")
 DATABASE = "project.sqlite"
 LOCATION_EPSILON = 0.000001
@@ -138,6 +139,8 @@ class Project:
                 self._migrate_v4()
             if version < 6:
                 self._migrate_v5()
+            if version < 7:
+                self._migrate_v6()
         except Exception:
             if self.db is not None:
                 self.db.close()
@@ -260,7 +263,7 @@ class Project:
 
     def alternatives(self, revision_id):
         return self.db.execute(
-            "SELECT id, name FROM alternative WHERE revision_id = ? ORDER BY id", (revision_id,)
+            "SELECT id, name, profile FROM alternative WHERE revision_id = ? ORDER BY id", (revision_id,)
         ).fetchall()
 
     def add_alternative(self, revision_id, name):
@@ -384,12 +387,13 @@ class Project:
             alignment_ids[row["id"]] = cursor.lastrowid
         for row in self.alternatives(revision_id):
             new_alternative = self._add_alternative(new_revision, row["name"])
+            self.db.execute("UPDATE alternative SET profile=? WHERE id=?", (row["profile"], new_alternative))
             for item in self.equipment(row["id"]):
                 self.db.execute(
-                    """INSERT INTO equipment(revision_id, alternative_id, alignment_id, offset_m, kind, label)
-                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    """INSERT INTO equipment(revision_id, alternative_id, alignment_id, offset_m, kind, label, automatic)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
                     (new_revision, new_alternative, alignment_ids[item["alignment_id"]],
-                     item["offset_m"], item["kind"], item["label"]),
+                     item["offset_m"], item["kind"], item["label"], item["automatic"]),
                 )
             boundary_ids = {}
             for boundary in self.boundaries(row["id"]):
@@ -472,6 +476,41 @@ class Project:
                 FOREIGN KEY (alignment_id, revision_id) REFERENCES alignment(id, revision_id)
             )""")
             self.db.execute("PRAGMA user_version = 6")
+
+    def _migrate_v6(self):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if self.db.execute("PRAGMA user_version").fetchone()[0] >= 7:
+                return
+            self.db.execute("ALTER TABLE alternative ADD COLUMN profile TEXT")
+            self.db.execute("ALTER TABLE equipment ADD COLUMN automatic INTEGER NOT NULL DEFAULT 0")
+            self.db.execute("PRAGMA user_version = 7")
+
+    def preview_placement(self, alternative_id, profile):
+        alt = self.db.execute("SELECT revision_id, profile FROM alternative WHERE id=?", (alternative_id,)).fetchone()
+        if not alt or profile not in PROFILES:
+            raise ValueError("대안과 신호시스템을 확인해 주세요.")
+        revision = alt["revision_id"]
+        items = self.equipment(alternative_id)
+        planned = propose(profile, self.alignments(revision), self.connections(revision),
+                          self.boundaries(alternative_id), items)
+        previous = tuple(item["id"] for item in items if item["automatic"])
+        return revision, alt["profile"], previous, planned
+
+    def apply_placement(self, alternative_id, profile, preview):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if preview != self.preview_placement(alternative_id, profile):
+                raise ValueError("배치 조건이 변경되었습니다. 미리보기를 다시 확인해 주세요.")
+            revision, _, _, planned = preview
+            self.db.execute("UPDATE alternative SET profile=? WHERE id=?", (profile, alternative_id))
+            self.db.execute("DELETE FROM equipment WHERE alternative_id=? AND automatic=1", (alternative_id,))
+            self.db.executemany(
+                """INSERT INTO equipment(revision_id, alternative_id, alignment_id, offset_m, kind, label, automatic)
+                   VALUES (?, ?, ?, ?, ?, ?, 1)""",
+                [(revision, alternative_id, item.alignment_id, item.offset, item.kind, item.label)
+                 for item in planned],
+            )
 
     def equipment(self, alternative_id):
         return self.db.execute(
