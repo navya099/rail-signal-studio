@@ -3,7 +3,7 @@
 from collections import defaultdict
 from dataclasses import dataclass
 from http.cookiejar import CookieJar
-from math import floor, isfinite
+from math import ceil, floor, isfinite
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -50,7 +50,32 @@ class StudyCancelled(ValueError):
     pass
 
 
-def build_study(alignments, connections, layout, route, name, stock, speed_kmh):
+def track_slopes(profile, origin, start, end):
+    """RailJSON uses per mille in track orientation, including on reverse runs."""
+    result = []
+    for part in profile.segments:
+        left = max(start, part.start - origin)
+        right = min(end, part.end - origin)
+        if right <= left:
+            continue
+        # The midpoint grade integrates the quadratic elevation exactly.
+        count = ceil((right - left) / 10) if part.rate else 1
+        if count > 100_000:
+            raise ValueError("종곡선 분할 수가 너무 많습니다.")
+        a = left
+        for i in range(1, count + 1):
+            b = right if i == count else left + (right - left) * i / count
+            begin, finish = mm(a) - mm(start), mm(b) - mm(start)
+            if finish > begin:
+                gradient = part.at(origin + (a + b) / 2)[1] * 1000
+                if not isfinite(gradient):
+                    raise ValueError("유효하지 않은 종단구배입니다.")
+                result.append({"begin": begin / 1000, "end": finish / 1000, "gradient": gradient})
+            a = b
+    return result
+
+
+def build_study(alignments, connections, layout, route, name, stock, speed_kmh, profiles=None):
     speed = number(speed_kmh, "제한속도")
     if speed <= 0:
         raise ValueError("제한속도는 0 km/h보다 커야 합니다.")
@@ -61,6 +86,16 @@ def build_study(alignments, connections, layout, route, name, stock, speed_kmh):
         raise ValueError("폐색 후보 탭의 검토 항목을 해결한 뒤 OSRD를 실행해 주세요.")
 
     lines = {row["id"]: row for row in alignments}
+    if profiles is not None:
+        for key, a, b in route.key:
+            line = lines[key]
+            profile = profiles.get(key)
+            if not profile or profile.error or not profile.segments:
+                raise ValueError(f"{line['name']} 선형에 유효한 설계 종단이 필요합니다.")
+            origin = line["start_station_m"]
+            if (mm(profile.segments[0].start - origin) > mm(min(a, b))
+                    or mm(profile.segments[-1].end - origin) < mm(max(a, b))):
+                raise ValueError(f"{line['name']} 종단이 선택한 진로 전체를 포함하지 않습니다.")
     points = {row["id"]: json.loads(row["plan_points"]) for row in alignments}
     cuts = {key: {0.0, row["length_m"]} for key, row in lines.items()}
     connections_at = [(row, *connection_positions(row, lines)) for row in connections]
@@ -94,8 +129,11 @@ def build_study(alignments, connections, layout, route, name, stock, speed_kmh):
             geo = [[(e - east0) / 111_320, (n - north0) / 111_320] for e, n in coords]
             if any(abs(x) > 180 or abs(y) > 90 for x, y in geo):
                 raise ValueError("선형의 좌표 범위가 너무 커 OSRD 개략 도면으로 변환할 수 없습니다.")
+            slopes = []
+            if profiles and line in profiles:
+                slopes = track_slopes(profiles[line], lines[line]["start_station_m"], start, end)
             track_sections.append({
-                "id": track_id, "length": length, "curves": [], "slopes": [], "loading_gauge_limits": [],
+                "id": track_id, "length": length, "curves": [], "slopes": slopes, "loading_gauge_limits": [],
                 "geo": {"type": "LineString", "coordinates": geo}, "extensions": {},
             })
 

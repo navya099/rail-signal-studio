@@ -7,6 +7,7 @@ from threading import Event
 import tkinter as tk
 from tkinter import simpledialog, ttk
 
+from .operations import grade_details, grade_inputs, grade_label
 from .osrd import DEFAULT_URL, OSRD_VERSION, GapSearch, OsrdClient, StudyCancelled, build_study
 from .traffic_comparison import TrafficComparison, comparable_runs
 
@@ -40,8 +41,11 @@ class TrafficDialog(simpledialog.Dialog):
         for index, (label, widget) in enumerate(fields):
             ttk.Label(frame, text=label).grid(row=index, column=0, sticky="w", padx=(0, 10), pady=3)
             widget.grid(row=index, column=1, sticky="ew", pady=3)
+        self.use_grade = tk.BooleanVar(frame)
+        ttk.Checkbutton(frame, text="두 열차 모두 종단구배 적용 (해제 시 평탄)", variable=self.use_grade).grid(
+            row=len(fields), columnspan=2, sticky="w")
         self.note = tk.StringVar(value="추가로 0초부터 탐색 상한까지 지정 단위로 경합을 검사합니다.")
-        ttk.Label(frame, textvariable=self.note, wraplength=380).grid(row=len(fields), columnspan=2, sticky="w", pady=5)
+        ttk.Label(frame, textvariable=self.note, wraplength=380).grid(row=len(fields)+1, columnspan=2, sticky="w", pady=5)
         return self.first
 
     def validate(self):
@@ -56,7 +60,7 @@ class TrafficDialog(simpledialog.Dialog):
         except ValueError as error:
             self.note.set(str(error))
             return False
-        self.selected_values = self.first.current(), self.second.current(), stock, speed, url, search
+        self.selected_values = self.first.current(), self.second.current(), stock, speed, url, search, self.use_grade.get()
         return True
 
     def apply(self):
@@ -83,7 +87,7 @@ class TrafficStudies(ttk.Frame):
         ttk.Label(self, textvariable=self.note, wraplength=760).pack(side="bottom", anchor="w")
         self.table = studio.result_table(self, (
             ("앞 열차 진로", 125), ("뒤 열차 진로", 125), ("입력 간격", 95),
-            ("입력 간격 경합", 105), ("첫 무경합 간격", 135), ("탐색 단위", 90),
+            ("입력 간격 경합", 105), ("첫 무경합 간격", 135), ("탐색 단위", 90), ("구배", 85),
         ))
         self.table.bind("<<TreeviewSelect>>", lambda _: self.update_buttons(), add=True)
         self.update_buttons()
@@ -101,7 +105,7 @@ class TrafficStudies(ttk.Frame):
                 first_free = result["first_free_s"]
                 self.table.insert("", "end", iid=key, values=(
                     *inputs["route_names"], f"{inputs['requested_s']}초", f"{len(result['requested_conflicts'])}건",
-                    "상한 내 없음" if first_free is None else f"{first_free}초", f"{inputs['step_s']}초",
+                    "상한 내 없음" if first_free is None else f"{first_free}초", f"{inputs['step_s']}초", grade_label(inputs),
                 ))
         if run_id is not None:
             self.table.selection_set(str(run_id))
@@ -133,9 +137,12 @@ class TrafficStudies(ttk.Frame):
         dialog = TrafficDialog(self.studio.root, names, defaults)
         if dialog.result is None:
             return
-        first, second, stock, speed, url, search = dialog.result
+        first, second, stock, speed, url, search, use_grade = dialog.result
         chosen = [route_ids[first], route_ids[second]]
         paths = [self.studio.resolved_routes[key] for key in chosen]
+        profiles = operations.select_profiles(paths) if use_grade else None
+        if use_grade and profiles is None:
+            return
         route_names = [self.studio.routes[key]["name"] for key in chosen]
         alignments, connections, layout = self.studio.alignments, self.studio.connections, self.studio.layout
         alternative_id = alternative["id"]
@@ -143,9 +150,10 @@ class TrafficStudies(ttk.Frame):
 
         def calculate(progress):
             client = OsrdClient(url)
-            studies = [build_study(alignments, connections, layout, path, name, stock, speed)
+            studies = [build_study(alignments, connections, layout, path, name, stock, speed, profiles)
                        for path, name in zip(paths, route_names)]
             inputs = {
+                **grade_inputs(studies[0], profiles),
                 "route_ids": chosen, "route_names": route_names, "route_paths": [path.key for path in paths],
                 "stock": stock, "speed_kmh": float(speed), "engine": OSRD_VERSION,
                 "requested_s": search.requested_s, "step_s": search.step_s, "maximum_s": search.maximum_s,
@@ -203,6 +211,7 @@ class TrafficStudies(ttk.Frame):
         window = tk.Toplevel(self)
         window.title("두 열차 경합 상세")
         window.minsize(580, 220)
+        ttk.Label(window, text=grade_details(inputs), wraplength=550).pack(anchor="w", padx=10)
         ttk.Label(window, text=f"{first} → {second} · {inputs['stock']} · {inputs['speed_kmh']:g} km/h").pack(
             anchor="w", padx=10, pady=(10, 0)
         )
@@ -233,6 +242,6 @@ class TrafficStudies(ttk.Frame):
         rows = self.studio.project.other_traffic_runs(alternative["id"])
         matches = comparable_runs(inputs, rows)
         if not matches:
-            self.note.set("같은 선로망의 다른 신호 대안에서 동일한 진로·차량·탐색 조건으로 검토한 결과를 저장해 주세요.")
+            self.note.set("같은 선로망의 다른 신호 대안에서 동일한 진로·차량·구배·탐색 조건으로 검토한 결과를 저장해 주세요.")
             return
         TrafficComparison(self, alternative["name"], run_id, inputs, result, matches)

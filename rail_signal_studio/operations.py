@@ -6,9 +6,28 @@ from queue import Empty, Queue
 import sqlite3
 from threading import Thread
 import tkinter as tk
-from tkinter import ttk
+from tkinter import simpledialog, ttk
 
 from .osrd import DEFAULT_URL, OSRD_VERSION, OsrdClient, build_study
+
+
+def grade_inputs(study, profiles):
+    if not profiles:
+        return {}
+    slopes = [(track["id"], track["slopes"]) for track in study.railjson["track_sections"]]
+    return {
+        "grade_profiles": {str(key): profile.name for key, profile in profiles.items()},
+        "grade_sha256": sha256(json.dumps(slopes, sort_keys=True).encode()).hexdigest(),
+    }
+
+
+def grade_label(inputs):
+    return "설계 종단" if inputs.get("grade_sha256") else "평탄"
+
+
+def grade_details(inputs):
+    names = ", ".join(inputs.get("grade_profiles", {}).values())
+    return f"설계 종단 · {names}" if names else "평탄 선로"
 
 
 class Operations(ttk.Frame):
@@ -35,13 +54,16 @@ class Operations(ttk.Frame):
         ):
             ttk.Label(controls, text=label).grid(row=0, column=column, sticky="w", padx=(0, 8))
             control.grid(row=1, column=column, sticky="ew", padx=(0, 8), pady=(2, 5))
+        self.use_grade = tk.BooleanVar(self)
+        ttk.Checkbutton(controls, text="종단구배 적용", variable=self.use_grade).grid(
+            row=0, column=4, columnspan=2, sticky="w")
         self.run_button = ttk.Button(controls, text="운전시분 계산", command=self.run)
         self.run_button.grid(row=1, column=4, sticky="w", pady=(2, 5))
         self.chart_button = ttk.Button(controls, text="시공간도", command=self.show_chart)
         self.chart_button.grid(row=1, column=5, sticky="w", padx=6, pady=(2, 5))
         ttk.Label(self, textvariable=self.note, wraplength=740).pack(side="bottom", anchor="w")
         self.table = studio.result_table(
-            self, (("진로", 75), ("차량", 155), ("제한속도", 95), ("운전시분", 95), ("거리", 90), ("실행 시각 (UTC)", 155))
+            self, (("진로", 75), ("차량", 155), ("제한속도", 95), ("운전시분", 95), ("거리", 90), ("실행 시각 (UTC)", 155), ("구배", 85))
         )
         self.table.bind("<<TreeviewSelect>>", lambda _: self.update_buttons(), add=True)
         self.update_buttons()
@@ -72,17 +94,42 @@ class Operations(ttk.Frame):
                 duration_ms, distance_mm, _ = samples[-1]
                 self.table.insert("", "end", iid=key, values=(
                     inputs["route_name"], inputs["stock"], f"{inputs['speed_kmh']:g} km/h",
-                    f"{duration_ms / 1000:.1f} s", f"{distance_mm / 1000:.1f} m", row["recorded_at"],
+                    f"{duration_ms / 1000:.1f} s", f"{distance_mm / 1000:.1f} m", row["recorded_at"], grade_label(inputs),
                 ))
         if run_id is not None:
             self.table.selection_set(str(run_id))
         if not self.busy:
-            self.note.set("평탄 선로 가정 · 단일 열차 개념 운전시분" if names else "진로표에서 개념 진로를 먼저 저장해 주세요.")
+            self.note.set("종단구배 적용을 해제하면 평탄 선로로 계산합니다." if names else "진로표에서 개념 진로를 먼저 저장해 주세요.")
         self.update_buttons()
 
     def update_buttons(self):
         self.run_button.configure(state="normal" if self.route.current() >= 0 and not self.busy else "disabled")
         self.chart_button.configure(state="normal" if self.table.selection() else "disabled")
+
+    def select_profiles(self, paths):
+        """Read source data on the UI thread, before starting the OSRD worker."""
+        chosen = {}
+        try:
+            for key in dict.fromkeys(key for path in paths for key, _, _ in path.key):
+                name = self.studio.lines[key]["name"]
+                options = self.studio.project.profiles(key)
+                if not options:
+                    raise ValueError(f"{name} 선형에 설계 종단이 없습니다. 평탄 가정은 종단구배 적용을 해제하세요.")
+                index = 1
+                if len(options) > 1:
+                    labels = "\n".join(f"{i}. {p.name}" for i, p in enumerate(options, 1))
+                    index = simpledialog.askinteger("설계 종단 선택", f"{name} · 사용할 번호를 입력하세요.\n{labels}",
+                                                    minvalue=1, maxvalue=len(options), parent=self.studio.root)
+                    if index is None:
+                        return None
+                profile = options[index - 1]
+                if profile.error:
+                    raise ValueError(f"{name} · {profile.error}")
+                chosen[key] = profile
+        except (OSError, ValueError, sqlite3.Error) as error:
+            self.studio.error(error)
+            return None
+        return chosen
 
     def run(self):
         alternative = self.current_alternative()
@@ -91,14 +138,20 @@ class Operations(ttk.Frame):
             return
         route_id = self.routes[index]
         route = self.studio.resolved_routes[route_id]
+        profiles = None
+        if self.use_grade.get():
+            profiles = self.select_profiles([route])
+            if profiles is None:
+                return
         name = self.studio.routes[route_id]["name"]
         stock, speed, url = self.stock.get().strip(), self.speed.get(), self.url.get().strip()
         alignments, connections, layout = self.studio.alignments, self.studio.connections, self.studio.layout
         alternative_id = alternative["id"]
         def calculate(_progress):
             client = OsrdClient(url)
-            study = build_study(alignments, connections, layout, route, name, stock, speed)
+            study = build_study(alignments, connections, layout, route, name, stock, speed, profiles)
             inputs = {
+                **grade_inputs(study, profiles),
                 "route_name": name, "route_id": route_id, "route_path": route.key,
                 "stock": stock, "speed_kmh": float(speed), "engine": OSRD_VERSION,
                 "railjson_sha256": sha256(json.dumps(study.railjson, sort_keys=True).encode()).hexdigest(),
@@ -172,6 +225,7 @@ class Operations(ttk.Frame):
         window.geometry("610x365")
         window.minsize(360, 245)
         ttk.Label(window, text=f"{inputs['stock']} · OSRD {inputs['engine']}").pack(anchor="w", padx=12, pady=8)
+        ttk.Label(window, text=grade_details(inputs), wraplength=550).pack(anchor="w", padx=12)
         canvas = tk.Canvas(window, background="#f5f8fc", highlightthickness=0)
         canvas.pack(fill="both", expand=True, padx=8, pady=(0, 8))
 

@@ -55,6 +55,49 @@ class DesktopTests(unittest.TestCase):
             self.assertIn("109.250", results[0][0])
             self.assertIn("+5.000", results[0][0])
 
+    def test_grade_runs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            studio = self.start_studio()
+            with patch("rail_signal_studio.app.filedialog.askdirectory", return_value=folder):
+                studio.open_project(create=True)
+            with patch("rail_signal_studio.app.filedialog.askopenfilename",
+                       return_value=str(SAMPLE.with_name("sample-profile.xml"))):
+                studio.import_landxml()
+            main = studio.alignments[0]["id"]
+            alt = studio.alternatives[0]["id"]
+            a, b = [studio.project.add_boundary(alt, main, at) for at in (1200, 1700)]
+            studio.project.add_route(alt, "Main", a, b, ((main, 200, 700),))
+            studio.refresh_boundaries()
+            ops = studio.operations
+            ops.stock.insert(0, "DMU")
+            ops.use_grade.set(True)
+
+            def wait():
+                deadline = time.monotonic() + 3
+                while ops.busy and time.monotonic() < deadline:
+                    studio.root.update()
+                    time.sleep(0.01)
+                self.assertFalse(ops.busy)
+
+            with patch("rail_signal_studio.operations.OsrdClient") as client:
+                client.return_value.run.return_value = ([(0, 0, 0), (40000, 500000, 0)], [])
+                ops.run_button.invoke()
+                wait()
+            inputs, _ = next(iter(ops.rows.values()))
+            self.assertEqual(inputs["grade_profiles"][str(main)], "Main design")
+
+            def submit(dialog, *args):
+                dialog.use_grade.set(True)
+                dialog.ok()
+
+            with patch.object(TrafficDialog, "wait_window", submit), patch("rail_signal_studio.traffic.OsrdClient") as client:
+                client.return_value.run_pair.return_value = (
+                    {"first_free_s": 0, "tested_grid_points": 1, "requested_conflicts": []}, [])
+                studio.traffic.run_button.invoke()
+                wait()
+            pair, _ = next(iter(studio.traffic.rows.values()))
+            self.assertEqual(pair["grade_sha256"], inputs["grade_sha256"])
+
     def test_division_preview(self):
         with tempfile.TemporaryDirectory() as folder:
             studio = self.start_studio()

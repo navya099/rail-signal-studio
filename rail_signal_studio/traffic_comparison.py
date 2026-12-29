@@ -16,6 +16,8 @@ def comparable_runs(baseline, rows):
     matches = []
     for row in rows:
         inputs = json.loads(row["inputs_json"])
+        if inputs.get("grade_sha256") != baseline.get("grade_sha256"):
+            continue
         if all(key in inputs and baseline[key] == inputs[key] for key in OPERATING_INPUTS):
             matches.append((row, inputs, json.loads(row["result_json"])))
     return matches

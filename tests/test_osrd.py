@@ -1,3 +1,4 @@
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -33,6 +34,47 @@ def example_study(project):
 
 
 class StudyTests(unittest.TestCase):
+    def test_grade_projection_at_turnout_and_reverse(self):
+        with TemporaryDirectory() as path:
+            project = Project(Path(path), create=True)
+            try:
+                parent = project.import_landxml(SAMPLE.with_name("sample-profile.xml"))
+                main, siding = [r["id"] for r in project.alignments(parent)]
+                rev = project.add_connection(parent, main, 1100, siding, "start", -1)
+                lines, switches = project.alignments(rev), project.connections(rev)
+                main = lines[0]["id"]
+                alt = project.alternatives(rev)[0]["id"]
+                a = project.add_boundary(alt, main, 1050)
+                b = project.add_boundary(alt, main, 2200)
+                layout = build_layout(lines, switches, project.boundaries(alt))
+                profile, = project.profiles(main)
+                forward, = find_routes(layout, a, b)
+                reverse, = find_routes(layout, b, a)
+                def study(route, profiles):
+                    return build_study(lines, switches, layout, route, "R", "DMU", 80, profiles)
+
+                graded = study(forward, {main: profile})
+                back = study(reverse, {main: profile})
+                self.assertEqual(graded.railjson, back.railjson)
+                self.assertEqual(back.expected_path[0][-1], "STOP_TO_START")
+                one, two, unused = graded.railjson["track_sections"]
+                self.assertEqual(one["slopes"], [{"begin": 0, "end": 100, "gradient": 20}])
+                self.assertEqual(two["slopes"][0], {"begin": 0, "end": 300, "gradient": 20})
+                self.assertEqual(unused["slopes"], [])
+                slopes = two["slopes"]
+                self.assertAlmostEqual(slopes[1]["gradient"], 19.25)
+                self.assertEqual(slopes[-1]["end"], two["length"])
+                self.assertTrue(all(x["end"] == y["begin"] for x, y in zip(slopes, slopes[1:])))
+                rise = sum((s["end"] - s["begin"]) * s["gradient"] / 1000 for s in slopes)
+                self.assertAlmostEqual(rise, 109.40204 - 102)
+                self.assertFalse(study(forward, None).railjson["track_sections"][0]["slopes"])
+                with self.assertRaisesRegex(ValueError, "설계 종단"):
+                    study(forward, {})
+                with self.assertRaisesRegex(ValueError, "전체"):
+                    study(forward, {main: replace(profile, segments=profile.segments[1:])})
+            finally:
+                project.close()
+
     def test_exports_turnout_and_expected_route_with_millimetre_offsets(self):
         with TemporaryDirectory() as path:
             project = Project(Path(path), create=True)
@@ -105,6 +147,9 @@ class StudyTests(unittest.TestCase):
                 peer_id = project.add_traffic_run(peer, {**inputs, "route_names": ["B1", "B2"]}, peer_result)
                 project.add_traffic_run(peer, {**inputs, "route_paths": inputs["route_paths"][::-1]}, peer_result)
                 project.add_traffic_run(peer, {**inputs, "step_s": 5}, peer_result)
+                graded = {**inputs, "grade_sha256": "grade-A"}
+                project.add_traffic_run(peer, graded, peer_result)
+                self.assertEqual(len(comparable_runs(graded, project.other_traffic_runs(baseline))), 1)
                 (row, _, result), = comparable_runs(inputs, project.other_traffic_runs(baseline))
                 self.assertEqual(row["id"], peer_id)
                 self.assertEqual(comparison_rows(base_result, result)[1], ("첫 무경합 간격", "40초", "0초", "-40초"))
