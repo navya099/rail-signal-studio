@@ -46,6 +46,42 @@ class StationTests(unittest.TestCase):
         self.assertEqual(other.station_tracks(rev), tracks)
         self.assertIsNone(other.db.execute("PRAGMA foreign_key_check").fetchone())
 
+    def test_station_signal_placement(self):
+        p = self.project
+        rev = p.add_connection(self.parent, self.main, 1100, self.branch, "start", -1)
+        main = p.alignments(rev)[0]["id"]
+        rev = p.save_station_track(rev, main, "가역", "1", "본선", 1050, 1350, 1120, 1320)
+        alt = p.alternatives(rev)[0]["id"]
+        peer = p.add_alternative(rev, "B")
+        key, = p.station_tracks(rev)
+        rows = p.station_signal_candidates(alt, key, 10)
+        self.assertEqual([(r.role, r.direction, r.offset) for r in rows],
+                         [("장내", 1, 50), ("출발", 1, 320), ("장내", -1, 350), ("출발", -1, 110)])
+        self.assertTrue(p.station_signal_candidates(alt, key, 25)[-1].problem)
+        with self.assertRaises(ValueError):
+            p.place_station_signals(peer, key, 10, rows)
+        ids = p.place_station_signals(alt, key, 10, [rows[0], rows[-1]])
+        self.assertEqual(len(ids), 2)
+        self.assertFalse(p.equipment(peer))
+        with self.assertRaises(ValueError):
+            p.place_station_signals(alt, key, 10, rows)
+        self.assertEqual(len(p.equipment(alt)), 2)
+        p.apply_placement(alt, "ATS", p.preview_placement(alt, "ATS"))
+        self.assertEqual(len(p.equipment(alt)), 2)
+        branch = p.alignments(rev)[1]["id"]
+        child = p.save_station_track(rev, branch, "가역", "2", "유치선", 1000, 1250)
+        alt = p.alternatives(child)[0]["id"]
+        self.assertEqual([(r["signal_role"], r["direction"]) for r in p.equipment(alt)],
+                         [("장내", 1), ("출발", -1)])
+        yard = list(p.station_tracks(child))[1]
+        shunt, = p.station_signal_candidates(alt, yard, 10)
+        self.assertEqual((shunt.role, shunt.direction, shunt.offset), ("입환", -1, 10))
+        p.add_equipment(alt, shunt.alignment_id, 1010, "신호기", "S1")
+        with self.assertRaises(ValueError):
+            p.place_station_signals(alt, yard, 10, [shunt])
+        with self.assertRaises(ValueError):
+            p.station_signal_candidates(alt, yard, 0)
+
     def test_invalid_edits_do_not_fork(self):
         p = self.project
         rev = p.save_station_track(self.parent, self.main, "가역", "1", "본선", 1050, 1350)

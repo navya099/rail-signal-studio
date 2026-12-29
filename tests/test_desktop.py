@@ -9,7 +9,7 @@ from unittest.mock import patch
 from rail_signal_studio.app import ConnectionDialog, PlacementDialog, RouteDialog, Studio
 from rail_signal_studio.division_dialog import DivisionDialog
 from rail_signal_studio.profile_dialog import ProfileDialog
-from rail_signal_studio.station_panel import TrackDialog
+from rail_signal_studio.station_panel import SignalDialog, TrackDialog
 from rail_signal_studio.traffic import TrafficDialog
 from rail_signal_studio.traffic_comparison import TrafficComparison
 
@@ -66,6 +66,17 @@ class DesktopTests(unittest.TestCase):
             with patch.object(DivisionDialog, "wait_window", load):
                 studio.divide_button.invoke()
             self.assertEqual(proposals, [50, 350])
+            def choose_signal(dialog, *args):
+                dialog.table.selection_set("0", "1")
+                dialog.ok()
+
+            with patch.object(SignalDialog, "wait_window", choose_signal):
+                panel.signals.invoke()
+            studio.root.update()
+            self.assertEqual(len(studio.devices), 2)
+            self.assertEqual(studio.tray.select(), str(studio.device_tab))
+            self.assertIn("장내신호기", studio.inspection.get())
+            studio.tray.select(panel)
             panel.remove.invoke()
             studio.root.update()
             self.assertFalse(panel.tracks)

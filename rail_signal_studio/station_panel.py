@@ -69,6 +69,75 @@ class TrackDialog(simpledialog.Dialog):
         return True
 
 
+class SignalDialog(simpledialog.Dialog):
+    def __init__(self, panel, alternative):
+        self.project = panel.studio.project
+        self.alt = alternative["id"]
+        self.key = panel.key()
+        track = panel.selected()
+        self.origin = panel.studio.lines[track.span.alignment_id]["start_station_m"]
+        super().__init__(panel.studio.root, f"역구내 신호 후보 · {track.station} {track.label} · {alternative['name']}")
+
+    def body(self, frame):
+        bar = ttk.Frame(frame)
+        bar.pack(fill="x", pady=6)
+        ttk.Label(bar, text="분기기·선로 끝 이격 (m)").pack(side="left")
+        self.gap = ttk.Entry(bar, width=10)
+        self.gap.insert(0, "10")
+        self.gap.pack(side="left", padx=6)
+        ttk.Button(bar, text="다시 계산", command=self.preview).pack(side="left")
+        ttk.Label(bar, text="개념설계 예시 · 실제 설치 기준과 연동 조건은 별도 검토").pack(side="right")
+        columns = ("신호기", "진행 방향", "측점 (m)", "배치 기준", "검토 결과")
+        self.table = ttk.Treeview(frame, columns=columns, show="headings", height=5, selectmode="extended")
+        for column, width in zip(columns, (95, 110, 110, 195, 170)):
+            self.table.heading(column, text=column)
+            self.table.column(column, width=width, anchor="center")
+        self.table.tag_configure("blocked", foreground="#a11d22")
+        self.table.pack(fill="x")
+        self.note = ttk.Label(frame)
+        self.note.pack(anchor="w", pady=6)
+        self.preview()
+        return self.table
+
+    def buttonbox(self):
+        box = ttk.Frame(self)
+        box.pack(pady=6)
+        ttk.Button(box, text="선택 후보 배치", command=self.ok).pack(side="left")
+        ttk.Button(box, text="취소", command=self.cancel).pack(side="left", padx=6)
+        self.bind("<Escape>", self.cancel)
+
+    def preview(self):
+        self.table.delete(*self.table.get_children())
+        self.clearance = self.gap.get()
+        try:
+            self.rows = self.project.station_signal_candidates(self.alt, self.key, self.clearance)
+        except (ValueError, sqlite3.Error) as error:
+            self.note.configure(text=str(error))
+            return
+        for i, row in enumerate(self.rows):
+            self.table.insert("", "end", iid=str(i), tags=("blocked",) if row.problem else (), values=(
+                row.role + "신호기", "측점 증가" if row.direction == 1 else "측점 감소",
+                f"{self.origin + row.offset:.3f}", row.basis, row.problem or "배치 가능"))
+        self.note.configure(text="배치할 행을 선택하세요. Ctrl 또는 Shift로 여러 행을 선택할 수 있습니다."
+                            if self.rows else "유치선에서 진행 방향의 분기기를 찾지 못했습니다.")
+
+    def validate(self):
+        if self.gap.get() != self.clearance:
+            self.preview()
+            return False
+        selected = [self.rows[int(i)] for i in self.table.selection()]
+        if not selected or any(c.problem for c in selected):
+            self.note.configure(text="배치 가능한 행만 선택하세요.")
+            return False
+        try:
+            self.result = self.project.place_station_signals(self.alt, self.key, self.clearance, selected)
+        except (ValueError, sqlite3.Error) as error:
+            self.preview()
+            self.note.configure(text=str(error))
+            return False
+        return True
+
+
 class StationPanel(ttk.Frame):
     def __init__(self, studio):
         super().__init__(studio.tray, padding=6)
@@ -79,7 +148,8 @@ class StationPanel(ttk.Frame):
         self.add = ttk.Button(bar, text="역내 선로 추가", command=self.edit)
         self.change = ttk.Button(bar, text="수정", command=lambda: self.edit(True))
         self.remove = ttk.Button(bar, text="삭제", command=self.delete)
-        for btn in (self.add, self.change, self.remove):
+        self.signals = ttk.Button(bar, text="역구내 신호 후보", command=self.place_signals)
+        for btn in (self.add, self.change, self.remove, self.signals):
             btn.pack(side="left", padx=3)
         ttk.Label(bar, text="청록색  선택 선로   ·   보라색  같은 역 선로   ·   주황색  승강장").pack(side="right")
         self.table = studio.result_table(self, [
@@ -108,8 +178,17 @@ class StationPanel(ttk.Frame):
 
     def update_buttons(self):
         self.add.configure(state="normal" if self.studio.alignments else "disabled")
-        for button in (self.change, self.remove):
+        for button in (self.change, self.remove, self.signals):
             button.configure(state="normal" if self.selected() else "disabled")
+
+    def place_signals(self):
+        alt = self.studio.selected(self.studio.alternative, self.studio.alternatives)
+        if alt and self.selected():
+            dialog = SignalDialog(self, alt)
+            if dialog.result:
+                self.studio.refresh_devices(dialog.result[0])
+                self.studio.tray.select(self.studio.device_tab)
+                self.studio.status.set(f"{alt['name']} · 역구내 신호기 {len(dialog.result)}개 배치")
 
     def edit(self, editing=False):
         dialog = TrackDialog(self, self.selected() if editing else None)

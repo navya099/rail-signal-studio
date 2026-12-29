@@ -519,7 +519,10 @@ class Studio:
     def select_new_revision(self, revision_id):
         alternative_name = self.alternative.get()
         self.refresh_revisions(revision_id, alternative_name)
-        self.status.set(f"배선 변경을 리비전 r{revision_id}에 저장했습니다.")
+        message = f"배선 변경을 리비전 r{revision_id}에 저장했습니다."
+        if any(item["signal_role"] for item in self.devices):
+            message += " 기존 역구내 신호기 측점은 유지됩니다. 변경된 배선과 대조하세요."
+        self.status.set(message)
 
     def refresh_connections(self):
         self.connection_table.delete(*self.connection_table.get_children())
@@ -665,9 +668,15 @@ class Studio:
         table = self.device_table
         table.delete(*table.get_children())
         for item in self.devices:
+            kind = item["kind"]
+            source = "자동" if item["automatic"] else "수동"
+            if item["signal_role"]:
+                direction = "증가" if item["direction"] == 1 else "감소"
+                kind = f"{item['signal_role']}신호기 · {direction}"
+                source = "역구내"
             table.insert("", "end", iid=str(item["id"]), values=(
-                item["label"], item["kind"], item["name"],
-                f"{item['start_station_m'] + item['offset_m']:.3f}", "자동" if item["automatic"] else "수동"))
+                item["label"], kind, item["name"],
+                f"{item['start_station_m'] + item['offset_m']:.3f}", source))
         if selected_id is not None:
             table.selection_set(str(selected_id))
             table.see(str(selected_id))
@@ -875,7 +884,10 @@ class Studio:
             active = str(item["id"]) in selected
             color = "#bb4400" if active else "#674391"
             self.canvas.create_line(x, y + (6 if dy > 0 else -6), x + dx, y + dy, fill=color, tags=tags)
-            self.canvas.create_text(x + dx, y + dy, text=symbols[item["kind"]], fill=color, tags=tags)
+            symbol = symbols[item["kind"]]
+            if item["signal_role"]:
+                symbol = item["signal_role"][0] + ("+" if item["direction"] == 1 else "−")
+            self.canvas.create_text(x + dx, y + dy, text=symbol, fill=color, tags=tags)
             if active:
                 self.canvas.create_text(x + dx, y + dy * 2, anchor="w" if x < width / 2 else "e",
                                         text=item["label"], fill=color, tags=tags)

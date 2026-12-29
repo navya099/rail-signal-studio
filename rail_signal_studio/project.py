@@ -7,7 +7,7 @@ from pathlib import Path
 import sqlite3
 from tempfile import NamedTemporaryFile
 
-from . import stations
+from . import station_signals, stations
 from .division import DivisionPreview, divide
 from .landxml import number, point_at, read_landxml
 from .placement import PROFILES, propose
@@ -16,7 +16,7 @@ from .topology import build_layout, connection_positions
 
 
 APP_ID = 0x52535331
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 EQUIPMENT_TYPES = ("신호기", "기구함", "발리스", "임피던스본드")
 DATABASE = "project.sqlite"
 LOCATION_EPSILON = 0.000001
@@ -145,6 +145,8 @@ class Project:
                 self._migrate_v6()
             if version < 8:
                 self._migrate_v7()
+            if version < 9:
+                self._migrate_v8()
         except Exception:
             if self.db is not None:
                 self.db.close()
@@ -401,6 +403,42 @@ class Project:
                 self.db.execute(stations.SCHEMA)
                 self.db.execute("PRAGMA user_version = 8")
 
+    def _migrate_v8(self):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if self.db.execute("PRAGMA user_version").fetchone()[0] < 9:
+                self.db.execute("ALTER TABLE equipment ADD COLUMN signal_role TEXT")
+                self.db.execute("ALTER TABLE equipment ADD COLUMN direction INTEGER CHECK(direction IN (-1, 1))")
+                self.db.execute("PRAGMA user_version = 9")
+
+    def station_signal_candidates(self, alternative_id, track_id, clearance):
+        row = self.db.execute("SELECT revision_id FROM alternative WHERE id=?", (alternative_id,)).fetchone()
+        if not row:
+            raise ValueError("신호 대안을 선택하세요.")
+        revision = row["revision_id"]
+        track = self.station_tracks(revision).get(track_id)
+        if not track:
+            raise ValueError("현재 대안의 역내 선로를 선택하세요.")
+        lines = {r["id"]: r for r in self.alignments(revision)}
+        return station_signals.candidates(alternative_id, track_id, track, lines, self.connections(revision),
+                                          self.equipment(alternative_id), clearance)
+
+    def place_station_signals(self, alternative_id, track_id, clearance, selected):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            valid = {c for c in self.station_signal_candidates(alternative_id, track_id, clearance) if not c.problem}
+            if not selected or len(set(selected)) != len(selected) or not valid.issuperset(selected):
+                raise ValueError("배치할 수 없는 후보입니다. 목록을 다시 확인하세요.")
+            ids = []
+            for c in selected:
+                cursor = self.db.execute(
+                    """INSERT INTO equipment(revision_id, alternative_id, alignment_id, offset_m, kind,
+                                              label, signal_role, direction)
+                       SELECT revision_id, id, ?, ?, '신호기', ?, ?, ? FROM alternative WHERE id=?""",
+                    (c.alignment_id, c.offset, c.label, c.role, c.direction, alternative_id))
+                ids.append(cursor.lastrowid)
+            return ids
+
     def station_tracks(self, revision_id):
         rows = self.db.execute("SELECT * FROM station_track WHERE revision_id=? ORDER BY station, label",
                                (revision_id,))
@@ -478,10 +516,12 @@ class Project:
             self.db.execute("UPDATE alternative SET profile=? WHERE id=?", (row["profile"], new_alternative))
             for item in self.equipment(row["id"]):
                 self.db.execute(
-                    """INSERT INTO equipment(revision_id, alternative_id, alignment_id, offset_m, kind, label, automatic)
-                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    """INSERT INTO equipment(revision_id, alternative_id, alignment_id, offset_m, kind, label,
+                                              automatic, signal_role, direction)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (new_revision, new_alternative, alignment_ids[item["alignment_id"]],
-                     item["offset_m"], item["kind"], item["label"], item["automatic"]),
+                     item["offset_m"], item["kind"], item["label"], item["automatic"],
+                     item["signal_role"], item["direction"]),
                 )
             boundary_ids = {}
             for boundary in self.boundaries(row["id"]):
