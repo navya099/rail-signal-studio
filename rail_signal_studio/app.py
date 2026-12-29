@@ -14,6 +14,7 @@ from .placement import PROFILES
 from .profile_dialog import ProfileDialog
 from .project import DATABASE, EQUIPMENT_TYPES, Project
 from .routes import find_conflicts, find_routes, switch_settings
+from .station_panel import StationPanel
 from .topology import build_layout
 from .traffic import TrafficStudies
 
@@ -358,6 +359,8 @@ class Studio:
         self.auto_place.pack(side="right", padx=4)
         self.device_table = self.result_table(self.device_tab, [
             ("명칭", 150), ("종류", 130), ("선형", 180), ("측점 (m)", 120), ("배치", 80)])
+        self.stations = StationPanel(self)
+        self.tray.add(self.stations, text="정거장 배선")
         self.tray.bind("<<NotebookTabChanged>>", lambda _: self.refresh_selection())
         ttk.Label(root, textvariable=self.status, padding=(12, 7)).pack(fill="x")
         self.refresh_selection()
@@ -461,6 +464,7 @@ class Studio:
         self.choose(self.alignment, self.alignments, [f"{row['name']} · {row['id']}" for row in self.alignments],
                     self.alignments[0]["id"] if self.alignments else None)
         self.refresh_connections()
+        self.stations.refresh(revision)
         self.refresh_alternatives(alternative_name=alternative_name)
 
     def refresh_alternatives(self, alternative_id=None, alternative_name=None):
@@ -759,7 +763,10 @@ class Studio:
         self.auto_place.configure(state="normal" if self.alternatives else "disabled")
         self.place.configure(state="normal" if alignment else "disabled")
         self.delete_device.configure(state="normal" if device else "disabled")
-        if tab == str(self.device_tab):
+        self.stations.update_buttons()
+        if tab == str(self.stations):
+            self.inspection.set(self.stations.inspect())
+        elif tab == str(self.device_tab):
             if device:
                 label, kind, name, station, source = self.device_table.item(device[0], "values")
                 self.inspection.set(f"{label} · {kind} ({source})\n{name}\n측점 {station} m")
@@ -834,9 +841,13 @@ class Studio:
             self.canvas.create_line(*coords, width=3 if selected else 2, fill="#205582" if selected else "#7b8c9e")
         self.draw_layout_selection(screen)
         switch_selection = self.connection_table.selection() if self.tray.select() == str(self.connection_tab) else ()
+        if self.tray.select() == str(self.stations) and self.stations.selected():
+            switch_selection = {str(key) for key in self.stations.selected().switches(self.connections, self.lines)}
         for connection in self.connections:
             e, n = point_at(self.geometry[connection["host_id"]], connection["host_offset_m"])
             x, y = screen(e, n)
+            if self.tray.select() == str(self.stations):
+                self.canvas.create_text(x, y - 14, text=f"P{connection['id']}", fill="#035f67")
             fill = "#035f67" if str(connection["id"]) in switch_selection else "#88c6ca"
             self.canvas.create_polygon(x - 6, y, x, y - 6, x + 6, y, x, y + 6,
                                        fill=fill, outline="#035f67")
@@ -871,6 +882,8 @@ class Studio:
 
     def draw_layout_selection(self, screen):
         tab = self.tray.select()
+        if tab == str(self.stations):
+            self.stations.draw(screen)
         if tab == str(self.section_tab) and self.section_table.selection():
             index = int(self.section_table.selection()[0]) - 1
             for span in self.layout.sections[index].spans:

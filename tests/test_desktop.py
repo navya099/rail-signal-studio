@@ -9,6 +9,7 @@ from unittest.mock import patch
 from rail_signal_studio.app import ConnectionDialog, PlacementDialog, RouteDialog, Studio
 from rail_signal_studio.division_dialog import DivisionDialog
 from rail_signal_studio.profile_dialog import ProfileDialog
+from rail_signal_studio.station_panel import TrackDialog
 from rail_signal_studio.traffic import TrafficDialog
 from rail_signal_studio.traffic_comparison import TrafficComparison
 
@@ -29,6 +30,46 @@ class DesktopTests(unittest.TestCase):
         self.addCleanup(gc.collect)
         self.addCleanup(studio.close)
         return studio
+
+    def test_station_editor(self):
+        with tempfile.TemporaryDirectory() as folder:
+            studio = self.start_studio()
+            with patch("rail_signal_studio.app.filedialog.askdirectory", return_value=folder):
+                studio.open_project(create=True)
+            with patch("rail_signal_studio.app.filedialog.askopenfilename", return_value=str(SAMPLE)):
+                studio.import_landxml()
+            panel = studio.stations
+            studio.tray.select(panel)
+            studio.root.update()
+
+            def submit(dialog, *args):
+                dialog.station.set("가역")
+                dialog.label.insert(0, "1")
+                for entry, at in zip(dialog.positions, (1050, 1350, 1120, 1320)):
+                    entry.insert(0, str(at))
+                dialog.ok()
+
+            with patch.object(TrackDialog, "wait_window", submit):
+                panel.add.invoke()
+            studio.root.update()
+            self.assertEqual(panel.selected().station, "가역")
+            self.assertIn("승강장 200.00", studio.inspection.get())
+            self.assertIn("#ffb347", [studio.canvas.itemcget(i, "fill") for i in studio.canvas.find_all()])
+            proposals = []
+
+            def load(dialog, *args):
+                dialog.load_ends()
+                dialog.update_preview()
+                proposals.extend(at for at, source in dialog.preview.plan.points if source == "정거장")
+                dialog.cancel()
+
+            with patch.object(DivisionDialog, "wait_window", load):
+                studio.divide_button.invoke()
+            self.assertEqual(proposals, [50, 350])
+            panel.remove.invoke()
+            studio.root.update()
+            self.assertFalse(panel.tracks)
+            self.assertEqual(len(studio.revisions), 3)
 
     def test_profile_lookup(self):
         with tempfile.TemporaryDirectory() as folder:

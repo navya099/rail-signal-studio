@@ -31,6 +31,10 @@ class DivisionDialog(simpledialog.Dialog):
             self.fields.append(value)
             ttk.Label(form, text=caption).grid(row=i//2, column=2*(i%2), sticky="w", padx=4)
             ttk.Entry(form, textvariable=value, width=18).grid(row=i//2, column=2*(i%2)+1)
+        self.ends, self.skipped = self.project.station_endpoints(self.line["revision_id"], self.line["id"])
+        if self.ends or self.skipped:
+            ttk.Button(form, text="역내 선로 양 끝 불러오기", command=self.load_ends).grid(
+                row=2, column=2, columnspan=2, sticky="e")
         brake = ttk.LabelFrame(frame, text="제동거리 기반 분할 · 단일 선형 개념 검토", padding=5)
         brake.pack(fill="x", pady=4)
         self.enabled = tk.BooleanVar(brake)
@@ -117,6 +121,15 @@ class DivisionDialog(simpledialog.Dialog):
         self.table.delete(*self.table.get_children())
         self.commit.configure(state="disabled")
         self.summary.configure(text="입력값을 변경했습니다. 미리보기를 실행하세요.")
+
+    def load_ends(self):
+        existing = self.fields[3].get().strip()
+        items = [item.strip() for item in existing.split(",")] if existing else []
+        self.fields[3].set(", ".join(dict.fromkeys(items + [str(at) for at in self.ends])))
+        text = f"역내 선로 끝 측점 {len(self.ends)}개를 불러왔습니다. 미리보기를 실행하세요."
+        if self.skipped:
+            text += " 분기기 접속점 제외 " + ", ".join(f"{at:.3f} m" for at in self.skipped)
+        self.summary.configure(text=text)
 
     def update_preview(self):
         self.invalidate()

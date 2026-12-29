@@ -7,6 +7,7 @@ from pathlib import Path
 import sqlite3
 from tempfile import NamedTemporaryFile
 
+from . import stations
 from .division import DivisionPreview, divide
 from .landxml import number, point_at, read_landxml
 from .placement import PROFILES, propose
@@ -15,7 +16,7 @@ from .topology import build_layout, connection_positions
 
 
 APP_ID = 0x52535331
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 EQUIPMENT_TYPES = ("신호기", "기구함", "발리스", "임피던스본드")
 DATABASE = "project.sqlite"
 LOCATION_EPSILON = 0.000001
@@ -142,6 +143,8 @@ class Project:
                 self._migrate_v5()
             if version < 7:
                 self._migrate_v6()
+            if version < 8:
+                self._migrate_v7()
         except Exception:
             if self.db is not None:
                 self.db.close()
@@ -391,7 +394,63 @@ class Project:
         with self.db:
             self.db.execute("DELETE FROM concept_route WHERE alternative_id = ? AND id = ?", (alternative_id, route_id))
 
-    def _fork_revision(self, revision_id, connections):
+    def _migrate_v7(self):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if self.db.execute("PRAGMA user_version").fetchone()[0] < 8:
+                self.db.execute(stations.SCHEMA)
+                self.db.execute("PRAGMA user_version = 8")
+
+    def station_tracks(self, revision_id):
+        rows = self.db.execute("SELECT * FROM station_track WHERE revision_id=? ORDER BY station, label",
+                               (revision_id,))
+        return {row["id"]: stations.from_row(row) for row in rows}
+
+    def station_endpoints(self, revision_id, alignment_id):
+        lines = {r["id"]: r for r in self.alignments(revision_id)}
+        origin = lines[alignment_id]["start_station_m"]
+        offsets = {at for t in self.station_tracks(revision_id).values()
+                   if t.span.alignment_id == alignment_id for at in (t.span.start_m, t.span.end_m)}
+        switches = [at for c in self.connections(revision_id) for line, at in connection_positions(c, lines)
+                    if line == alignment_id]
+        available, excluded = [], []
+        for at in sorted(offsets):
+            blocked = any(abs(at - switch) <= LOCATION_EPSILON for switch in switches)
+            (excluded if blocked else available).append(origin + at)
+        return available, excluded
+
+    def save_station_track(self, revision_id, alignment_id, station, label, role, start, end,
+                           platform_start="", platform_end="", *, track_id=None):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            lines = {r["id"]: r for r in self.alignments(revision_id)}
+            if alignment_id not in lines:
+                raise ValueError("현재 리비전의 선형을 선택하세요.")
+            track = stations.make_track(lines[alignment_id], station, label, role, start, end,
+                                        platform_start, platform_end)
+            tracks = self.station_tracks(revision_id)
+            if track_id is not None and track_id not in tracks:
+                raise ValueError("현재 리비전의 역내 선로를 선택하세요.")
+            for key, other in tracks.items():
+                if key == track_id:
+                    continue
+                if (other.station, other.label) == (track.station, track.label):
+                    raise ValueError("같은 정거장에 이미 있는 선로명입니다.")
+                if (other.span.alignment_id == alignment_id and other.span.start_m < track.span.end_m
+                        and track.span.start_m < other.span.end_m):
+                    raise ValueError(f"{other.station} {other.label} 선로 구간과 겹칩니다.")
+            tracks[track_id] = track
+            return self._fork_revision(revision_id, self.connections(revision_id), tracks)
+
+    def remove_station_track(self, revision_id, track_id):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            tracks = self.station_tracks(revision_id)
+            if tracks.pop(track_id, None) is None:
+                raise ValueError("현재 리비전의 역내 선로를 선택하세요.")
+            return self._fork_revision(revision_id, self.connections(revision_id), tracks)
+
+    def _fork_revision(self, revision_id, connections, tracks=None):
         cursor = self.db.execute(
             """INSERT INTO track_revision(source_name, source_path, source_hash, coordinate_system, parent_id)
                SELECT source_name, source_path, source_hash, coordinate_system, id
@@ -407,6 +466,13 @@ class Project:
                 (new_revision, row["name"], row["start_station_m"], row["length_m"], row["plan_points"]),
             )
             alignment_ids[row["id"]] = cursor.lastrowid
+        if tracks is None:
+            tracks = self.station_tracks(revision_id)
+        self.db.executemany(
+            """INSERT INTO station_track(revision_id, station, label, role, alignment_id, start_m, end_m,
+                                         platform_start, platform_end) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [track.record(new_revision, alignment_ids) for track in tracks.values()],
+        )
         for row in self.alternatives(revision_id):
             new_alternative = self._add_alternative(new_revision, row["name"])
             self.db.execute("UPDATE alternative SET profile=? WHERE id=?", (row["profile"], new_alternative))
