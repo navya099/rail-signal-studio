@@ -3,7 +3,8 @@ import sqlite3
 import tempfile
 import unittest
 
-from rail_signal_studio.division import divide
+from rail_signal_studio.division import Braking, divide
+from rail_signal_studio.vertical import Profile, Segment
 from rail_signal_studio.project import Project
 from rail_signal_studio.routes import find_routes
 from rail_signal_studio.topology import build_layout
@@ -13,6 +14,57 @@ SAMPLE = Path(__file__).resolve().parents[1] / "examples" / "sample-line.xml"
 
 
 class DivisionTests(unittest.TestCase):
+    def test_brake_spacing_and_delay(self):
+        line = dict(length_m=1200, start_station_m=1000)
+        plan = divide(line, [], [], 500, 72, "", "", Braking(1, 2))
+        self.assertEqual(len(plan.checks), 5)
+        self.assertEqual(plan.checks[0].distance, 240)
+        self.assertEqual(plan.short_count, 0)
+        shifted = divide(line, [], [240], 500, 72, "", "", Braking(1, 2))
+        self.assertEqual(len(shifted.checks), 4)
+        self.assertNotIn(240, dict(shifted.points))
+        limited = divide(line, [], [], 500, 72, "10", "", Braking(1, 2))
+        self.assertEqual(limited.short_count, 6)
+
+    def test_grade_extremes_and_coverage(self):
+        profile = Profile("test", (Segment(1000, 1300, 0, 0.02, -0.0001),))
+        line = dict(length_m=300, start_station_m=1000)
+        def plan(direction, decel=1):
+            return divide(line, [], [], 500, 72, "", "", Braking(decel, 0, direction, 0), profile)
+        self.assertAlmostEqual(plan(1).checks[0].grade, -0.01)
+        self.assertAlmostEqual(plan(-1).checks[0].grade, -0.02)
+        self.assertEqual(plan(0).checks, plan(-1).checks)
+        self.assertAlmostEqual(plan(0).checks[0].distance, 200 / (1 - 9.80665 * 0.02))
+        with self.assertRaisesRegex(ValueError, "유효 감속도"):
+            plan(0, 0.1)
+        line["length_m"] = 301
+        with self.assertRaisesRegex(ValueError, "전체"):
+            plan(1)
+        for invalid in [Braking(0, 1), Braking(1, -1), Braking(float("nan"), 1)]:
+            with self.assertRaises(ValueError):
+                divide(line, [], [], 500, 72, "", "", invalid)
+
+    def test_brake_application_guard(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = Project(Path(folder), create=True)
+            try:
+                rev = project.import_landxml(SAMPLE.with_name("sample-profile.xml"))
+                main = project.alignments(rev)[0]["id"]
+                alt = project.alternatives(rev)[0]["id"]
+                args = (alt, main, 500, 100, "", "", "ATP")
+                bad = project.preview_division(*args, braking=Braking(0.8, 2, 0, 0))
+                self.assertGreater(bad.plan.short_count, 0)
+                with self.assertRaisesRegex(ValueError, "부족"):
+                    project.apply_division(*args, bad)
+                self.assertFalse(project.boundaries(alt))
+                self.assertFalse(project.equipment(alt))
+                good = project.preview_division(*args, braking=Braking(1.2, 2, 0, 0))
+                project.apply_division(*args, good)
+                self.assertEqual(len(project.boundaries(alt)), 2)
+                self.assertEqual(len(project.equipment(alt)), 4)
+            finally:
+                project.close()
+
     def test_time_cap_and_turnout(self):
         line = dict(length_m=600, start_station_m=1000)
         plan = divide(line, [400], [100], 300, 72, "5", "1200")

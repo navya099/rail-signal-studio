@@ -537,7 +537,7 @@ class Project:
              for item in planned],
         )
 
-    def preview_division(self, alternative_id, alignment_id, target, speed, seconds, stations, profile):
+    def preview_division(self, alternative_id, alignment_id, target, speed, seconds, stations, profile, braking=None):
         alt = self.db.execute("SELECT * FROM alternative WHERE id=?", (alternative_id,)).fetchone()
         if not alt or (profile and profile not in PROFILES):
             raise ValueError("대안과 프로파일을 확인하세요.")
@@ -551,8 +551,14 @@ class Project:
                     if key == alignment_id]
         rows = list(self.boundaries(alternative_id))
         existing = [r["offset_m"] for r in rows if r["alignment_id"] == alignment_id]
-        plan = divide(line, existing, switches, target, speed, seconds, stations)
-        additions = [at for at, source in plan.points if source in ("정거장", "균등분할")]
+        vertical = None
+        if braking and braking.profile_index is not None:
+            options = self.profiles(alignment_id)
+            if not 0 <= braking.profile_index < len(options):
+                raise ValueError("선택한 설계 종단을 찾을 수 없습니다.")
+            vertical = options[braking.profile_index]
+        plan = divide(line, existing, switches, target, speed, seconds, stations, braking, vertical)
+        additions = [at for at, source in plan.points if source in ("정거장", "균등분할", "제동분할")]
         for index, at in enumerate(additions, 1):
             rows.append(dict(id=-index, alignment_id=alignment_id, name=line["name"],
                              start_station_m=line["start_station_m"], offset_m=at))
@@ -572,7 +578,10 @@ class Project:
     def apply_division(self, alternative_id, alignment_id, target, speed, seconds, stations, profile, preview):
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            if preview != self.preview_division(alternative_id, alignment_id, target, speed, seconds, stations, profile):
+            if preview.plan.short_count:
+                raise ValueError("제동거리 부족 구간이 있어 적용할 수 없습니다.")
+            if preview != self.preview_division(alternative_id, alignment_id, target, speed, seconds, stations,
+                                                profile, preview.plan.braking):
                 raise ValueError("분할 조건이 변경되었습니다. 다시 미리보기를 실행하세요.")
             self.db.executemany(
                 """INSERT INTO detection_boundary(revision_id, alternative_id, alignment_id, offset_m)

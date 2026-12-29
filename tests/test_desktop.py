@@ -98,6 +98,34 @@ class DesktopTests(unittest.TestCase):
             pair, _ = next(iter(studio.traffic.rows.values()))
             self.assertEqual(pair["grade_sha256"], inputs["grade_sha256"])
 
+    def test_braking_preview(self):
+        with tempfile.TemporaryDirectory() as folder:
+            studio = self.start_studio()
+            with patch("rail_signal_studio.app.filedialog.askdirectory", return_value=folder):
+                studio.open_project(create=True)
+            with patch("rail_signal_studio.app.filedialog.askopenfilename",
+                       return_value=str(SAMPLE.with_name("sample-profile.xml"))):
+                studio.import_landxml()
+            studio.root.update()
+            results = []
+
+            def choose(dialog, *args):
+                dialog.enabled.set(True)
+                dialog.grade.current(1)
+                dialog.deceleration.set("0.8")
+                dialog.update_preview()
+                results.append(dialog.commit.instate(["disabled"]))
+                results.append(len(dialog.table.tag_has("short")))
+                dialog.deceleration.set("1.2")
+                dialog.update_preview()
+                results.append(dialog.preview.plan.checks[0].grade)
+                dialog.ok()
+
+            with patch.object(DivisionDialog, "wait_window", choose):
+                studio.divide_button.invoke()
+            self.assertEqual(results, [True, 3, -0.02])
+            self.assertEqual(len(studio.boundaries), 2)
+
     def test_division_preview(self):
         with tempfile.TemporaryDirectory() as folder:
             studio = self.start_studio()
