@@ -32,6 +32,59 @@ class DesktopTests(unittest.TestCase):
         self.addCleanup(studio.close)
         return studio
 
+    def test_diagram_edits_and_scroll(self):
+        with tempfile.TemporaryDirectory() as folder:
+            studio = self.start_studio()
+            with patch("rail_signal_studio.app.filedialog.askdirectory", return_value=folder):
+                studio.open_project(create=True)
+            with patch("rail_signal_studio.app.filedialog.askopenfilename", return_value=str(SAMPLE)):
+                studio.import_landxml()
+            studio.root.update()
+            main, siding = [r["id"] for r in studio.alignments]
+            child = studio.project.add_connection(studio.revisions[0]["id"], main, 1100, siding, "start", -1)
+            studio.select_new_revision(child)
+            main, siding = [r["id"] for r in studio.alignments]
+            alt = studio.alternatives[0]["id"]
+            for i in range(1, 15):
+                studio.project.add_boundary(alt, main, 1100 + i*25)
+            studio.refresh_boundaries()
+            studio.diagram_button.invoke()
+            studio.root.update()
+            canvas = studio.canvas
+            diagram = studio.schematic
+            self.assertEqual(len(canvas.find_withtag(f"switch-{studio.connections[0]['id']}")), 5)
+            self.assertTrue(canvas.find_withtag("section-1"))
+            studio.tray.select(studio.block_tab)
+            crossing = [i for i, block in enumerate(studio.layout.blocks)
+                        if len({part.alignment_id for part, _ in block.path}) > 1]
+            self.assertTrue(crossing)
+            for index in crossing:
+                studio.block_table.selection_set(str(index))
+                studio.root.update()
+                self.assertEqual(len(canvas.find_withtag(f"switch-{studio.connections[0]['id']}")), 6)
+            studio.tray.select(0)
+            studio.root.update()
+            canvas.xview_moveto(0.5)
+            studio.root.update()
+            lane = diagram.lanes[main]
+            x = 140
+            at = lane.offset_at(canvas.canvasx(x))
+            canvas.event_generate("<Button-1>", x=x, y=lane.y)
+            studio.root.update()
+            self.assertAlmostEqual(float(studio.station.get()), 1000+at, places=5)
+            self.assertEqual(studio.station.get(), studio.device_station.get())
+            studio.add_button.invoke()
+            studio.root.update()
+            self.assertEqual(len(studio.boundaries), 15)
+            studio.remove_button.invoke()
+            studio.root.update()
+            self.assertEqual(len(studio.boundaries), 14)
+            studio.diagram_button.invoke()
+            studio.root.update()
+            self.assertEqual(canvas.canvasx(0), 0)
+            self.assertFalse(canvas.find_withtag("rail"))
+            self.assertTrue(canvas.find_withtag(f"boundary-{studio.boundaries[0]['id']}"))
+
     def test_station_editor(self):
         with tempfile.TemporaryDirectory() as folder:
             studio = self.start_studio()
@@ -84,6 +137,17 @@ class DesktopTests(unittest.TestCase):
             studio.refresh_boundaries()
             studio.tray.select(studio.route_tab)
             studio.root.update()
+            studio.diagram_button.invoke()
+            studio.root.update()
+            self.assertTrue(studio.canvas.find_withtag(f"track-{panel.key()}"))
+            self.assertTrue(any(studio.canvas.type(i) == "rectangle" and studio.canvas.itemcget(i, "fill") == "#ffc879"
+                                for i in studio.canvas.find_all()))
+            marker = studio.canvas.find_withtag(f"device-{studio.devices[0]['id']}")[-1]
+            x, y = studio.canvas.coords(marker)
+            studio.canvas.event_generate("<Button-1>", x=int(x), y=int(y))
+            studio.root.update()
+            self.assertEqual(studio.tray.select(), str(studio.device_tab))
+            studio.tray.select(studio.route_tab)
             output = Path(folder) / "table.csv"
 
             def inspect_table(dialog, *args):

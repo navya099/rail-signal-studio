@@ -15,6 +15,7 @@ from .placement import PROFILES
 from .profile_dialog import ProfileDialog
 from .project import DATABASE, EQUIPMENT_TYPES, Project
 from .routes import find_conflicts, find_routes, switch_settings
+from .schematic import Schematic
 from .station_panel import StationPanel
 from .topology import build_layout
 from .traffic import TrafficStudies
@@ -260,10 +261,22 @@ class Studio:
         self.profile_button = ttk.Button(left, text="종단면도", command=self.show_profile)
         self.profile_button.pack(fill="x", pady=6)
 
-        center = ttk.LabelFrame(body, text="노선 평면도", padding=5)
+        self.diagram_mode = tk.BooleanVar(root)
+        self.diagram_button = ttk.Checkbutton(left, text="신호 단선결선도", variable=self.diagram_mode,
+                                              command=self.toggle_diagram)
+        self.diagram_button.pack(anchor="w")
+        self.diagram_hint = ttk.Label(left, text="비축척 · 측점 단위 m\n점선은 분기기 연결\n주황 막대는 승강장\n선로 클릭으로 측점 입력")
+
+        center = self.center = ttk.LabelFrame(body, text="노선 평면도", padding=5)
         center.grid(row=0, column=1, sticky="nsew")
-        self.canvas = tk.Canvas(center, background="#f5f8fc", highlightthickness=0)
+        self.drawing = ttk.Frame(center)
+        self.drawing.pack(fill="both", expand=True)
+        self.canvas = tk.Canvas(self.drawing, background="#f5f8fc", highlightthickness=0)
         self.canvas.pack(fill="both", expand=True)
+        self.schematic = Schematic(self)
+        self.horizontal = ttk.Scrollbar(self.drawing, orient="horizontal", command=self.canvas.xview)
+        self.vertical = ttk.Scrollbar(self.drawing, command=self.canvas.yview)
+        self.canvas.configure(xscrollcommand=self.horizontal.set, yscrollcommand=self.vertical.set)
         self.canvas.bind("<Configure>", lambda _: self.draw())
         self.canvas.bind("<Button-1>", self.select_marker)
         ttk.Label(center, textvariable=self.coordinate_note).pack(anchor="w", padx=5)
@@ -831,6 +844,7 @@ class Studio:
             self.inspection.set("도면이나 표에서 객체를 선택하세요.")
         self.import_button.configure(state="normal" if self.project else "disabled")
         self.new_alternative.configure(state="normal" if self.revisions else "disabled")
+        self.diagram_button.configure(state="normal" if self.alignments else "disabled")
         self.profile_button.configure(state="normal" if alignment else "disabled")
         self.divide_button.configure(state="normal" if alignment else "disabled")
         self.add_button.configure(state="normal" if alignment else "disabled")
@@ -848,11 +862,30 @@ class Studio:
             self.coordinate_note.set("")
         self.draw()
 
+    def toggle_diagram(self):
+        if self.diagram_mode.get():
+            self.center.configure(text="신호 단선결선도 · 비축척")
+            self.diagram_hint.pack(anchor="w", pady=4)
+            self.horizontal.pack(side="bottom", fill="x", before=self.canvas)
+            self.vertical.pack(side="right", fill="y", before=self.canvas)
+        else:
+            self.center.configure(text="노선 평면도")
+            self.diagram_hint.pack_forget()
+            self.horizontal.pack_forget()
+            self.vertical.pack_forget()
+            self.canvas.xview_moveto(0)
+            self.canvas.yview_moveto(0)
+            self.canvas.configure(scrollregion="")
+        self.draw()
+
     def draw(self):
         self.canvas.delete("all")
         if not self.geometry:
             self.canvas.create_text(self.canvas.winfo_width() / 2, self.canvas.winfo_height() / 2,
                                     text="LandXML을 가져오면 평면 선형이 표시됩니다.", fill="#46586b")
+            return
+        if self.diagram_mode.get():
+            self.schematic.draw()
             return
         east = [point[1] for points in self.geometry.values() for point in points]
         north = [point[2] for points in self.geometry.values() for point in points]
@@ -915,28 +948,39 @@ class Studio:
 
     def draw_layout_selection(self, screen):
         tab = self.tray.select()
-        if tab == str(self.stations):
+        if tab == str(self.stations) and screen is not None:
             self.stations.draw(screen)
+        elif tab == str(self.stations) and self.stations.selected():
+            self.schematic.span(self.stations.selected().span, "#087c82", width=7)
         if tab == str(self.section_tab) and self.section_table.selection():
             index = int(self.section_table.selection()[0]) - 1
             for span in self.layout.sections[index].spans:
                 self.draw_span(span, screen, "#087c82")
         if tab == str(self.block_tab) and self.block_table.selection():
             index = int(self.block_table.selection()[0])
+            if screen is None:
+                self.schematic.highlight_connections(self.layout.blocks[index].path, "#087c82", 5)
             for span, forward in self.layout.blocks[index].path:
                 self.draw_span(span, screen, "#087c82", forward)
         if tab == str(self.route_tab) and self.route_table.selection():
             route = self.resolved_routes.get(int(self.route_table.selection()[0]))
             if route:
+                if screen is None:
+                    self.schematic.highlight_connections(route.path, "#087c82", 5)
                 for span, forward in route.path:
                     self.draw_span(span, screen, "#087c82", forward)
         if tab == str(self.conflict_tab) and self.conflict_table.selection():
             conflict = self.conflicts[int(self.conflict_table.selection()[0])]
             for route_id, color, width in ((conflict.first_id, "#087c82", 8), (conflict.second_id, "#a53c16", 4)):
+                if screen is None:
+                    self.schematic.highlight_connections(self.resolved_routes[route_id].path, color, width)
                 for span, forward in self.resolved_routes[route_id].path:
                     self.draw_span(span, screen, color, forward, width)
 
     def draw_span(self, span, screen, color, forward=None, width=5):
+        if screen is None:
+            self.schematic.span(span, color, forward, width)
+            return
         points = self.geometry[span.alignment_id]
         start = bisect_left(points, span.start_m, key=lambda point: point[0])
         end = bisect_left(points, span.end_m, key=lambda point: point[0])
@@ -951,6 +995,8 @@ class Studio:
 
     def select_marker(self, _event):
         tags = self.canvas.gettags("current")
+        if self.diagram_mode.get() and self.geometry:
+            self.schematic.click(_event)
         for tag in tags:
             if tag.startswith("device-"):
                 key = tag.removeprefix("device-")
