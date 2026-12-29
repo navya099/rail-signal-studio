@@ -33,3 +33,45 @@ class RouteTests(unittest.TestCase):
         self.assertEqual((conflict.first_id, conflict.second_id), (10, 11))
         self.assertEqual(conflict.sections, branch.sections)
         self.assertEqual(conflict.switches, (6,))
+
+
+class InterlockingTests(unittest.TestCase):
+    def setUp(self):
+        self.limits = [dict(b, name="Main", start_station_m=1000) for b in BOUNDARIES]
+        self.layout = build_layout(LINES, [SWITCH], self.limits)
+        self.signal = dict(name="Main", start_station_m=1000, id=7, label="S1", signal_role="장내", alignment_id=1, offset_m=10, direction=1)
+
+    def entries(self, endpoints, signals):
+        from rail_signal_studio.interlocking import build_entries
+        routes = {}
+        paths = {}
+        for i, (start, end) in enumerate(endpoints, 1):
+            routes[i] = dict(name=f"R{i}", start_boundary_id=start, end_boundary_id=end)
+            options = find_routes(self.layout, start, end)
+            if options:
+                paths[i] = options[0]
+        return build_entries(routes, paths, self.limits, signals, [SWITCH], find_conflicts(paths, [SWITCH]))
+
+    def test_shared_origin_and_opposed_switches(self):
+        main, branch = self.entries([(1, 3), (1, 4)], [self.signal])
+        self.assertEqual(main.signal_id, branch.signal_id)
+        self.assertEqual(main.signal_id, 7)
+        self.assertEqual(main.values[6], "P6 정위")
+        self.assertEqual(branch.values[6], "P6 반위")
+        self.assertIn(" → ", main.values[7])
+        self.assertEqual((main.values[8], branch.values[8]), ("R2", "R1"))
+
+    def test_unresolved_and_direction(self):
+        reverse = dict(self.signal, direction=-1)
+        mismatch, broken, orphan = self.entries([(1, 3), (3, 4)], [reverse])
+        self.assertEqual(mismatch.values[-1], "신호기 방향 불일치")
+        self.assertIsNone(mismatch.signal_id)
+        self.assertEqual(broken.values[6:9], ("", "", ""))
+        self.assertEqual(orphan.signal_id, 7)
+        self.assertIsNone(orphan.route_id)
+        duplicate = self.entries([(1, 3)], [self.signal, dict(self.signal, id=8)])
+        self.assertTrue(all(row.review for row in duplicate))
+        self.assertEqual(len(duplicate), 3)
+        valid, = self.entries([(3, 1)], [dict(reverse, offset_m=80)])
+        self.assertFalse(valid.review)
+        self.assertEqual(valid.values[4], "감소")

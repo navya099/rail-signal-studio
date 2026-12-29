@@ -8,6 +8,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from .division_dialog import DivisionDialog
+from .interlocking_dialog import InterlockingDialog
 from .landxml import point_at
 from .operations import Operations
 from .placement import PROFILES
@@ -325,6 +326,8 @@ class Studio:
         self.add_route_button.pack(fill="x")
         self.remove_route_button = ttk.Button(route_actions, text="진로 삭제", command=self.remove_route)
         self.remove_route_button.pack(fill="x", pady=5)
+        self.interlocking_button = ttk.Button(route_actions, text="개념 연동표", command=self.show_interlocking)
+        self.interlocking_button.pack(fill="x")
         self.route_table = self.result_table(
             self.route_tab, (("진로", 75), ("출발 경계", 160), ("도착 경계", 160), ("검지구간", 105), ("상태", 85))
         )
@@ -595,6 +598,22 @@ class Studio:
         self.operations.refresh()
         self.traffic.refresh()
 
+    def show_interlocking(self):
+        alt = self.selected(self.alternative, self.alternatives)
+        if not alt or not (self.routes or any(d["signal_role"] for d in self.devices)):
+            return
+        entry = InterlockingDialog(self, alt).result
+        if not entry:
+            return
+        if entry.route_id is not None:
+            tab, table, key = self.route_tab, self.route_table, entry.route_id
+        else:
+            tab, table, key = self.device_tab, self.device_table, entry.signal_id
+        self.tray.select(tab)
+        table.selection_set(str(key))
+        table.see(str(key))
+        self.refresh_selection()
+
     def add_route(self):
         alternative = self.selected(self.alternative, self.alternatives)
         if not alternative or len(self.boundaries) < 2:
@@ -819,6 +838,8 @@ class Studio:
         self.add_connection_button.configure(state="normal" if len(self.alignments) >= 2 else "disabled")
         self.remove_connection_button.configure(state="normal" if self.connection_table.selection() else "disabled")
         self.add_route_button.configure(state="normal" if len(self.boundaries) >= 2 else "disabled")
+        has_entries = self.routes or any(d["signal_role"] for d in self.devices)
+        self.interlocking_button.configure(state="normal" if has_entries else "disabled")
         self.remove_route_button.configure(state="normal" if self.route_table.selection() else "disabled")
         if alignment:
             start = alignment["start_station_m"]

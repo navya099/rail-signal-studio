@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from rail_signal_studio.app import ConnectionDialog, PlacementDialog, RouteDialog, Studio
 from rail_signal_studio.division_dialog import DivisionDialog
+from rail_signal_studio.interlocking_dialog import InterlockingDialog
 from rail_signal_studio.profile_dialog import ProfileDialog
 from rail_signal_studio.station_panel import SignalDialog, TrackDialog
 from rail_signal_studio.traffic import TrafficDialog
@@ -76,6 +77,26 @@ class DesktopTests(unittest.TestCase):
             self.assertEqual(len(studio.devices), 2)
             self.assertEqual(studio.tray.select(), str(studio.device_tab))
             self.assertIn("장내신호기", studio.inspection.get())
+            alt = studio.alternatives[0]["id"]
+            line = studio.alignments[0]["id"]
+            a, b = [studio.project.add_boundary(alt, line, at) for at in (1050, 1320)]
+            route = studio.project.add_route(alt, "R1", a, b, ((line, 50, 320),))
+            studio.refresh_boundaries()
+            studio.tray.select(studio.route_tab)
+            studio.root.update()
+            output = Path(folder) / "table.csv"
+
+            def inspect_table(dialog, *args):
+                dialog.export()
+                dialog.ok()
+
+            with patch.object(InterlockingDialog, "wait_window", inspect_table), patch(
+                    "rail_signal_studio.interlocking_dialog.filedialog.asksaveasfilename", return_value=str(output)):
+                studio.interlocking_button.invoke()
+            self.assertEqual(studio.route_table.selection(), (str(route),))
+            report = output.read_text(encoding="utf-8-sig")
+            self.assertIn("위치·방향 일치", report)
+            self.assertIn("연결 진로 없음", report)
             studio.tray.select(panel)
             panel.remove.invoke()
             studio.root.update()
