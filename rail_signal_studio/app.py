@@ -7,6 +7,7 @@ import sqlite3
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
+from .division_dialog import DivisionDialog
 from .landxml import point_at
 from .operations import Operations
 from .placement import PROFILES
@@ -273,6 +274,8 @@ class Studio:
         self.add_button.pack(fill="x")
         self.remove_button = ttk.Button(right, text="선택 경계 삭제", command=self.remove_boundary)
         self.remove_button.pack(fill="x", pady=6)
+        self.divide_button = ttk.Button(right, text="폐색 자동분할", command=self.divide_blocks)
+        self.divide_button.pack(fill="x")
 
         self.tray = ttk.Notebook(root)
         self.tray.pack(fill="x", padx=12, pady=(8, 0))
@@ -689,6 +692,16 @@ class Studio:
         self.refresh_devices()
         self.refresh_selection()
 
+    def divide_blocks(self):
+        alt = self.selected(self.alternative, self.alternatives)
+        line = self.selected(self.alignment, self.alignments)
+        if alt and line:
+            dialog = DivisionDialog(self.root, self.project, alt, line)
+            if dialog.result is not None:
+                self.refresh_alternatives(alt["id"])
+                self.tray.select(0)
+                self.status.set(f"{line['name']} · 검지 경계 {dialog.result}개 추가")
+
     def add_boundary(self):
         alternative = self.selected(self.alternative, self.alternatives)
         alignment = self.selected(self.alignment, self.alignments)
@@ -765,6 +778,7 @@ class Studio:
             self.inspection.set("도면이나 표에서 객체를 선택하세요.")
         self.import_button.configure(state="normal" if self.project else "disabled")
         self.new_alternative.configure(state="normal" if self.revisions else "disabled")
+        self.divide_button.configure(state="normal" if alignment else "disabled")
         self.add_button.configure(state="normal" if alignment else "disabled")
         self.remove_button.configure(state="normal" if row is not None else "disabled")
         self.add_connection_button.configure(state="normal" if len(self.alignments) >= 2 else "disabled")

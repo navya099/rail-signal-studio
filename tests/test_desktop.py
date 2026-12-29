@@ -1,3 +1,4 @@
+import gc
 from pathlib import Path
 import tempfile
 import time
@@ -6,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from rail_signal_studio.app import ConnectionDialog, PlacementDialog, RouteDialog, Studio
+from rail_signal_studio.division_dialog import DivisionDialog
 from rail_signal_studio.traffic import TrafficDialog
 from rail_signal_studio.traffic_comparison import TrafficComparison
 
@@ -22,8 +24,32 @@ class DesktopTests(unittest.TestCase):
                 self.skipTest(f"Tk display is unavailable: {error}")
             raise
         studio = Studio(root)
+        # Collect Tk cycles on the main thread before HTTP worker tests start.
+        self.addCleanup(gc.collect)
         self.addCleanup(studio.close)
         return studio
+
+    def test_division_preview(self):
+        with tempfile.TemporaryDirectory() as folder:
+            studio = self.start_studio()
+            with patch("rail_signal_studio.app.filedialog.askdirectory", return_value=folder):
+                studio.open_project(create=True)
+            with patch("rail_signal_studio.app.filedialog.askopenfilename", return_value=str(SAMPLE)):
+                studio.import_landxml()
+            studio.root.update()
+
+            def choose(dialog, *args):
+                dialog.profile.set("ATP")
+                self.assertIsNone(dialog.preview)
+                dialog.update_preview()
+                self.assertEqual(len(dialog.table.get_children()), 4)
+                dialog.ok()
+
+            with patch.object(DivisionDialog, "wait_window", choose):
+                studio.divide_button.invoke()
+            studio.root.update()
+            self.assertEqual(len(studio.boundaries), 2)
+            self.assertEqual(len(studio.devices), 4)
 
     def test_automatic_equipment_preview(self):
         with tempfile.TemporaryDirectory() as folder:

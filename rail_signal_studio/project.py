@@ -7,6 +7,7 @@ from pathlib import Path
 import sqlite3
 from tempfile import NamedTemporaryFile
 
+from .division import DivisionPreview, divide
 from .landxml import number, point_at, read_landxml
 from .placement import PROFILES, propose
 from .routes import find_routes
@@ -503,14 +504,62 @@ class Project:
             if preview != self.preview_placement(alternative_id, profile):
                 raise ValueError("배치 조건이 변경되었습니다. 미리보기를 다시 확인해 주세요.")
             revision, _, _, planned = preview
-            self.db.execute("UPDATE alternative SET profile=? WHERE id=?", (profile, alternative_id))
-            self.db.execute("DELETE FROM equipment WHERE alternative_id=? AND automatic=1", (alternative_id,))
+            self._replace_equipment(revision, alternative_id, profile, planned)
+
+    def _replace_equipment(self, revision, alternative_id, profile, planned):
+        self.db.execute("UPDATE alternative SET profile=? WHERE id=?", (profile, alternative_id))
+        self.db.execute("DELETE FROM equipment WHERE alternative_id=? AND automatic=1", (alternative_id,))
+        self.db.executemany(
+            """INSERT INTO equipment(revision_id, alternative_id, alignment_id, offset_m, kind, label, automatic)
+               VALUES (?, ?, ?, ?, ?, ?, 1)""",
+            [(revision, alternative_id, item.alignment_id, item.offset, item.kind, item.label)
+             for item in planned],
+        )
+
+    def preview_division(self, alternative_id, alignment_id, target, speed, seconds, stations, profile):
+        alt = self.db.execute("SELECT * FROM alternative WHERE id=?", (alternative_id,)).fetchone()
+        if not alt or (profile and profile not in PROFILES):
+            raise ValueError("대안과 프로파일을 확인하세요.")
+        revision = alt["revision_id"]
+        lines = {r["id"]: r for r in self.alignments(revision)}
+        if alignment_id not in lines:
+            raise ValueError("현재 대안의 선형을 선택하세요.")
+        line = lines[alignment_id]
+        connections = self.connections(revision)
+        switches = [at for c in connections for key, at in connection_positions(c, lines)
+                    if key == alignment_id]
+        rows = list(self.boundaries(alternative_id))
+        existing = [r["offset_m"] for r in rows if r["alignment_id"] == alignment_id]
+        plan = divide(line, existing, switches, target, speed, seconds, stations)
+        additions = [at for at, source in plan.points if source in ("정거장", "균등분할")]
+        for index, at in enumerate(additions, 1):
+            rows.append(dict(id=-index, alignment_id=alignment_id, name=line["name"],
+                             start_station_m=line["start_station_m"], offset_m=at))
+        rows.sort(key=lambda row: (row["alignment_id"], row["offset_m"]))
+        items = self.equipment(alternative_id)
+        if profile:
+            planned = propose(profile, list(lines.values()), connections, rows, items)
+        else:
+            layout = build_layout(list(lines.values()), connections, rows)
+            if layout.issues:
+                raise ValueError(layout.issues[0])
+            planned = ()
+        previous = tuple(item["id"] for item in items if item["automatic"])
+        return DivisionPreview(revision, alternative_id, alignment_id, profile, alt["profile"],
+                               plan, tuple(additions), previous, planned)
+
+    def apply_division(self, alternative_id, alignment_id, target, speed, seconds, stations, profile, preview):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if preview != self.preview_division(alternative_id, alignment_id, target, speed, seconds, stations, profile):
+                raise ValueError("분할 조건이 변경되었습니다. 다시 미리보기를 실행하세요.")
             self.db.executemany(
-                """INSERT INTO equipment(revision_id, alternative_id, alignment_id, offset_m, kind, label, automatic)
-                   VALUES (?, ?, ?, ?, ?, ?, 1)""",
-                [(revision, alternative_id, item.alignment_id, item.offset, item.kind, item.label)
-                 for item in planned],
+                """INSERT INTO detection_boundary(revision_id, alternative_id, alignment_id, offset_m)
+                   VALUES (?, ?, ?, ?)""",
+                [(preview.revision, alternative_id, alignment_id, at) for at in preview.additions],
             )
+            if profile:
+                self._replace_equipment(preview.revision, alternative_id, profile, preview.planned)
 
     def equipment(self, alternative_id):
         return self.db.execute(
