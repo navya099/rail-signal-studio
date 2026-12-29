@@ -11,6 +11,7 @@ from .division_dialog import DivisionDialog
 from .landxml import point_at
 from .operations import Operations
 from .placement import PROFILES
+from .profile_dialog import ProfileDialog
 from .project import DATABASE, EQUIPMENT_TYPES, Project
 from .routes import find_conflicts, find_routes, switch_settings
 from .topology import build_layout
@@ -253,6 +254,9 @@ class Studio:
         self.alignment = ttk.Combobox(left, state="readonly", width=21)
         self.alignment.pack(fill="x", pady=3)
         self.alignment.bind("<<ComboboxSelected>>", lambda _: self.refresh_selection())
+
+        self.profile_button = ttk.Button(left, text="종단면도", command=self.show_profile)
+        self.profile_button.pack(fill="x", pady=6)
 
         center = ttk.LabelFrame(body, text="노선 평면도", padding=5)
         center.grid(row=0, column=1, sticky="nsew")
@@ -692,6 +696,20 @@ class Studio:
         self.refresh_devices()
         self.refresh_selection()
 
+    def show_profile(self):
+        line = self.selected(self.alignment, self.alignments)
+        if not line:
+            return
+        try:
+            profiles = self.project.profiles(line["id"])
+        except (OSError, ValueError, sqlite3.Error) as error:
+            self.error(error)
+            return
+        if not profiles:
+            messagebox.showinfo("종단면도", "선택한 선형에 설계 종단(ProfAlign)이 없습니다.", parent=self.root)
+            return
+        ProfileDialog(self.root, line, profiles, self.boundaries)
+
     def divide_blocks(self):
         alt = self.selected(self.alternative, self.alternatives)
         line = self.selected(self.alignment, self.alignments)
@@ -778,6 +796,7 @@ class Studio:
             self.inspection.set("도면이나 표에서 객체를 선택하세요.")
         self.import_button.configure(state="normal" if self.project else "disabled")
         self.new_alternative.configure(state="normal" if self.revisions else "disabled")
+        self.profile_button.configure(state="normal" if alignment else "disabled")
         self.divide_button.configure(state="normal" if alignment else "disabled")
         self.add_button.configure(state="normal" if alignment else "disabled")
         self.remove_button.configure(state="normal" if row is not None else "disabled")

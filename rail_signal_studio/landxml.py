@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from math import atan2, ceil, cos, dist, hypot, isfinite, pi, sin
 from xml.etree import ElementTree
 
+from .vertical import Profile, read_profiles
+
 
 UNITS = {
     "meter": 1.0,
@@ -20,6 +22,7 @@ class Alignment:
     name: str
     start_station_m: float
     points: list[tuple[float, float, float]]
+    profiles: tuple[Profile, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -168,7 +171,7 @@ def read_alignment(element, scale):
         declared_length = number(element.get("length"), "선형 길이") * scale
         if abs(declared_length - offset) > JOIN_TOLERANCE_M:
             raise ValueError("선형 길이와 구성 요소 길이의 합이 일치하지 않습니다.")
-    return Alignment(element.get("name") or "이름 없는 선형", station, points)
+    return Alignment(element.get("name") or "이름 없는 선형", station, points, tuple(read_profiles(element, scale)))
 
 
 def read_landxml(raw):

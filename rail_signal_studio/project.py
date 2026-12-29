@@ -257,6 +257,27 @@ class Project:
     def revisions(self):
         return self.db.execute("SELECT id, source_name, parent_id FROM track_revision ORDER BY id").fetchall()
 
+    def profiles(self, alignment_id):
+        # Import and revision forks both preserve source order, even for duplicate names.
+        row = self.db.execute(
+            """SELECT r.source_hash, (SELECT count(*) FROM alignment b
+                   WHERE b.revision_id=a.revision_id AND b.id<a.id) AS position
+               FROM alignment a JOIN track_revision r ON r.id=a.revision_id WHERE a.id=?""",
+            (alignment_id,),
+        ).fetchone()
+        if not row:
+            raise ValueError("선형을 확인하세요.")
+        digest = row["source_hash"]
+        if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            raise ValueError("원본 LandXML 식별자가 잘못되었습니다.")
+        raw = (self.directory / "sources" / (digest + ".xml")).read_bytes()
+        if sha256(raw).hexdigest() != digest:
+            raise ValueError("보관된 LandXML이 가져온 원본과 다릅니다.")
+        lines = read_landxml(raw).alignments
+        if row["position"] >= len(lines):
+            raise ValueError("원본에 해당 선형이 없습니다.")
+        return lines[row["position"]].profiles
+
     def alignments(self, revision_id):
         return self.db.execute(
             "SELECT * FROM alignment WHERE revision_id = ? ORDER BY id", (revision_id,)

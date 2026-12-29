@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from rail_signal_studio.app import ConnectionDialog, PlacementDialog, RouteDialog, Studio
 from rail_signal_studio.division_dialog import DivisionDialog
+from rail_signal_studio.profile_dialog import ProfileDialog
 from rail_signal_studio.traffic import TrafficDialog
 from rail_signal_studio.traffic_comparison import TrafficComparison
 
@@ -28,6 +29,31 @@ class DesktopTests(unittest.TestCase):
         self.addCleanup(gc.collect)
         self.addCleanup(studio.close)
         return studio
+
+    def test_profile_lookup(self):
+        with tempfile.TemporaryDirectory() as folder:
+            studio = self.start_studio()
+            profile = SAMPLE.with_name("sample-profile.xml")
+            with patch("rail_signal_studio.app.filedialog.askdirectory", return_value=folder):
+                studio.open_project(create=True)
+            with patch("rail_signal_studio.app.filedialog.askopenfilename", return_value=str(profile)):
+                studio.import_landxml()
+            studio.station.insert(0, "1500")
+            studio.add_boundary()
+            studio.root.update()
+            results = []
+
+            def inspect(dialog, *args):
+                dialog.station.insert(0, "1500")
+                dialog.lookup()
+                results.append((dialog.readout["text"], len(dialog.canvas.find_withtag("boundary"))))
+                dialog.cancel()
+
+            with patch.object(ProfileDialog, "wait_window", inspect):
+                studio.profile_button.invoke()
+            self.assertEqual(results[0][1], 1)
+            self.assertIn("109.250", results[0][0])
+            self.assertIn("+5.000", results[0][0])
 
     def test_division_preview(self):
         with tempfile.TemporaryDirectory() as folder:
